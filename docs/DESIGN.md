@@ -207,8 +207,8 @@ Open at stage 1:
 | One call's output goes into the conversation whole. | Only `read_file` caps what it returns. A `run_command` call that prints 30 MB adds 30 MB to every later request. | The context view |
 | Call ids are not made unique. | A call the model sends without an id gets an invented one, which can collide with a real one. | Not assigned yet |
 | A hard link crosses the file tools' boundary. | A hard link inside the working directory to a file outside it can be read and edited. | The sandbox |
-| Ctrl-C leaves a running command behind outside a container. | The loop exits and the `run_command` tool's command runs on until its time limit. Inside the container, the container's exit ends it. | Not assigned yet |
-| A background process blocks the loop. | If a command starts a process in the background, the loop waits until that process exits or closes its output. | Not assigned yet |
+| Ctrl-C leaves a running command behind outside a container. | The loop exits and the `run_command` tool's command runs on until its time limit. Inside the container, the container's exit ends it. | Policy |
+| A background process blocks the loop. | If a command starts a process in the background, the loop waits until that process exits or closes its output. | Policy |
 | Each `run_command` call runs in a fresh shell. | A `cd` or a variable set by one call is gone in the next. | Not assigned yet |
 | Text sent with a tool call is not shown. | It goes into the conversation. The reader sees only the call. | Not assigned yet |
 | Output that is not text is altered. | Bytes that are not valid UTF-8 are replaced before the output reaches the model. | Not assigned yet |

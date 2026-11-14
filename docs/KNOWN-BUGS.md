@@ -27,7 +27,7 @@ When a bug is fixed, it moves to "Fixed" at the tag that fixes it.
 | 9 | The argument check accepts `NaN` and infinity as numbers and passes them to the tool. It refuses `1.0` for an integer. | `loop.py` |
 | 10 | A tool name or argument text from the model is printed as it arrived. A name that contains a newline can forge a `+` line on the terminal. | `loop.py` |
 | 11 | Call ids are not made unique. When the model sends a call without an id, the loop invents one, and it can collide with a real one. | `loop.py` |
-| 12 | A malformed call is kept in the conversation as it arrived and sent back to the LLM service, which may reject the next request. | `loop.py` |
+| 12 | A call whose `function` part is malformed, for example one that is text where an object should be, is kept in the conversation as it arrived and sent back to the LLM service, which may reject the next request. The loop repairs two other faults before it keeps a call: a call with no id is given one, and a call that is not an object becomes an empty call. | `loop.py` |
 | 13 | A reply cut off by the model's output limit is taken as the final answer. The loop ignores the reason the model stopped. | `loop.py` |
 | 14 | An old-style `function_call` reply, or a tool call the model writes out as text, is taken as the final answer. | `loop.py` |
 | 15 | A few rare inputs end the run with a Python traceback. Examples: very deeply nested JSON in a reply, an API key that contains a newline. | `loop.py` |
