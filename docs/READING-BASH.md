@@ -1,0 +1,99 @@
+# Reading the bash
+
+A short guide to the bash used in this repo, for readers who are new to it. It covers what the code here uses and nothing more.
+
+The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file` and `tests/live.sh`.
+
+## Values
+
+| You see | It means |
+|---|---|
+| `name=value` | Keep a value under a name. No spaces around the `=`. |
+| `"$name"` | The value kept under `name`. The quotes keep it in one piece if it holds spaces. |
+| `${NAME:-60}` | The value of `NAME`, or `60` if `NAME` is not set. |
+| `$1` | The first argument given to the script. `${1:-}` is the same, or nothing if there is none. |
+| `"$@"` | All the arguments, each kept in one piece. |
+| `$?` | The exit code of the last command. 0 means it worked. Anything else means it failed. |
+| `$(( 2 + 3 ))` | Arithmetic. The result takes the place of the expression. |
+
+## Running programs
+
+| You see | It means |
+|---|---|
+| `name=$(command)` | Run the command and keep what it prints under `name`. |
+| `a \| b` | Run `a` and give what it prints to `b` as input. |
+| `a && b` | Run `b` only if `a` worked. |
+| `a \|\| b` | Run `b` only if `a` failed. |
+| `{ a; b; }` | Treat several commands as one. Often seen after `\|\|`. |
+| `( a; b )` | Run the commands apart from the rest of the script. A `cd` inside does not change directory outside. |
+| `exit 1` | Stop the script with that exit code. |
+| `--` | Marks the end of a command's options, so a file name that starts with `-` is not taken for an option. |
+
+## Input and output
+
+Every program has three streams: standard input, standard output and standard error.
+
+| You see | It means |
+|---|---|
+| `command <file` | Give the command that file as its input. |
+| `command >file` | Send what the command prints to that file, replacing what was there. |
+| `command 2>file` | Send its error output to that file. |
+| `command 2>&1` | Send its error output to the same place as its ordinary output. |
+| `echo text >&2` | Print on standard error, so the text stays apart from the ordinary output. |
+| `</dev/null` | Give the command no input at all. `>/dev/null` throws its output away. |
+| `command <<<"$text"` | Give the command that text as its input. |
+| `cat <<'EOF'` ... `EOF` | Print the lines between the two markers exactly as they are. |
+
+## Tests
+
+`if` runs a command and looks at whether it worked. `[[ ... ]]` is a command made for testing things.
+
+```
+if [[ -z $path ]]; then
+    echo "path is empty"
+fi
+```
+
+| You see | True when |
+|---|---|
+| `[[ -z $text ]]` | The text is empty. |
+| `[[ $a == $b ]]` | The two are the same text. `!=` is the opposite. |
+| `[[ $text != "$root"/* ]]` | The text does not start with the value of `root` and a slash. On the right-hand side, `*` matches anything. |
+| `[[ -e path ]]` | Something exists at that path. |
+| `[[ -f path ]]` | It is an ordinary file. |
+| `[[ -d path ]]` | It is a directory. |
+| `[[ -x path ]]` | It exists and can be run. |
+| `[[ ! ... ]]` | The test inside is false. |
+| `[[ $n -eq 0 ]]` | The two numbers are equal. `-gt` means greater than. |
+| `(( a >= b ))` | A comparison of numbers. |
+| `if ! command; then` | The command failed. |
+
+## Functions and housekeeping
+
+| You see | It means |
+|---|---|
+| `name() { ... }` | A function: a named group of commands. It is run by writing `name`. |
+| `local x=1` | Inside a function, a name that exists only there. |
+| `shift` | Drop the first argument. The second becomes `$1`. |
+| `trap 'command' EXIT` | Run that command when the script ends, however it ends. |
+| `set -u` | Treat the use of a name that was never set as an error. |
+| `set -o pipefail` | A pipeline fails if any command in it fails. |
+
+## Programs the scripts call
+
+These are separate programs that the scripts start.
+
+| Program | What it does here |
+|---|---|
+| `jq` | Reads and builds JSON. `jq -r '.path // empty'` prints the value of `path` as plain text, or nothing if there is none. |
+| `timeout` | Runs a command and stops it after a time limit. |
+| `realpath` | Turns a path into a full one, with every `..` and link followed. |
+| `head -c N` | Prints the first N bytes of a file. |
+| `stat -c %s` | Prints a file's size in bytes. |
+| `wc -c` | Counts bytes. |
+| `mktemp` | Creates an empty file, or with `-d` a directory, under a name nothing else is using. |
+| `mv`, `rm`, `mkdir -p`, `chmod`, `dirname` | Move, remove, create a directory, set permissions, and give the directory part of a path. |
+| `cat` | Prints a file, or copies its input to its output. |
+| `printf` | Prints text built from a pattern. `%d` is replaced by a number. |
+| `sed`, `grep` | `sed` edits each line of text as it passes through. `grep` looks for lines that match. |
+| `test` | The same tests as `[[ ... ]]`, as a program. |

@@ -1,0 +1,89 @@
+# Reading the Python
+
+A short guide to the Python used in this repo, for readers who are new to it. It covers what the code here uses and nothing more.
+
+The Python files are `loop.py`, `tools/edit_file`, `tests/test_loop.py` and `tests/fake_llm.py`.
+
+## Values
+
+| You see | It means |
+|---|---|
+| `name = value` | Keep a value under a name. |
+| `"text"` or `'text'` | A piece of text, called a string. |
+| `f"exit {code}"` | Text with the value of `code` put in. |
+| `{"key": value}` | A dictionary: values looked up by key. A JSON object becomes a dictionary. |
+| `[a, b, c]` | A list. A JSON array becomes a list. |
+| `(a, b)` | A fixed group of values, called a tuple. |
+| `None`, `True`, `False` | Nothing, yes and no. |
+| `a, b = x, y` | Two assignments at once. |
+
+## Looking inside values
+
+| You see | It means |
+|---|---|
+| `d["key"]` | The value for that key. It is an error if the key is missing. |
+| `d.get("key")` | The value for that key, or `None` if it is missing. `d.get("key", x)` gives `x` when it is missing. |
+| `items[0]` | The first item of a list. `items[-1]` is the last. |
+| `text[-500:]` | The last 500 characters. |
+| `x in items` | True if `x` is one of the items, or one of a dictionary's keys. |
+| `d.items()` | The dictionary's keys and values, in pairs. |
+| `isinstance(v, str)` | True if `v` is text. `dict`, `list`, `int` and `bool` are tested the same way. |
+| `{**d, "key": value}` | A copy of dictionary `d` with one value replaced or added. |
+
+## Doing things
+
+| You see | It means |
+|---|---|
+| `def name(a, b):` | A function. The indented lines under it are what it does. |
+| `"""text"""` | Under a `def`, a description of what the function does. |
+| `return value` | End the function and hand back a value. `return a, b` hands back two. |
+| `if ...:` / `elif ...:` / `else:` | Do the first indented block whose condition is true. |
+| `not`, `and`, `or` | Combine conditions. `a or b` also gives `b` when `a` is empty. |
+| `for x in items:` | Do the indented block once for each item. |
+| `while True:` | Do the indented block again and again, until a `return` or `break`. |
+| `continue` | Go straight to the next turn of the loop. |
+| `[f(x) for x in items]` | A new list holding `f(x)` for each item. |
+
+## When things go wrong
+
+| You see | It means |
+|---|---|
+| `try:` / `except E:` | Do the first block. If it fails with error `E`, do the second block and carry on. |
+| `finally:` | Do this block afterwards, whether or not anything failed. |
+| `raise` | Report an error to whoever called this code. |
+| `with open(path) as f:` | Open a file, use it as `f`, and close it when the block ends, even if something fails. |
+| `sys.exit(1)` | Stop the program with that exit code. |
+
+## Classes
+
+The tests and the fake LLM use classes. A class groups functions that share data.
+
+| You see | It means |
+|---|---|
+| `class Name(Base):` | A class built on another one, which it extends. |
+| `def method(self):` | A function that belongs to the class. `self` is the object it is working on. |
+| `self.work` | A value kept on that object. |
+
+## The last two lines of a program
+
+```
+if __name__ == "__main__":
+    main()
+```
+
+Run `main()` when the file is run as a program. The lines are skipped when another file loads this one to use its functions.
+
+## Parts of the standard library
+
+These come with Python. Nothing is installed.
+
+| Module | What it does here |
+|---|---|
+| `json` | `json.loads` turns JSON text into dictionaries and lists. `json.dumps` turns them back into text. |
+| `subprocess` | Asks the operating system to start a program, and collects its output and exit code. |
+| `urllib` | Sends a request to a web address and reads the response. |
+| `os`, `sys` | The environment, files and paths, the program's arguments and its three streams. |
+| `pathlib` | File paths as objects, such as `Path(__file__).parent`. |
+| `tempfile` | Creates temporary files and directories. |
+| `unittest` | Runs the tests. |
+| `http.server`, `threading` | A small web server and a way to run it in the background, used by the fake LLM. |

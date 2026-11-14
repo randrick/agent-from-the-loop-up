@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Pragmatic AI: An AI Agent From the Loop Up
+# https://github.com/randrick/agent-from-the-loop-up
+# Copyright (c) 2026 Ray Andrick
+# SPDX-License-Identifier: MIT
+# Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
+#
+# Tool: write_file. Create a file inside the working directory, or replace it,
+# with exactly the content given. Missing directories are created.
+#
+# The tool protocol (the same for every tool):
+#   write_file --schema   print this tool's description as JSON, then exit 0
+#   write_file < args     read {"path": "...", "content": "..."} on standard
+#                         input, write the file, report it, exit 0; or print
+#                         "error: ..." and exit 1
+
+# New to bash? docs/READING-BASH.md explains the syntax this file uses.
+
+# -u: an unset variable is an error. pipefail: a pipeline fails if any part of
+# it fails.
+set -uo pipefail
+
+# Asked to describe itself: print the description and stop.
+if [[ ${1:-} == --schema ]]; then
+    cat <<'EOF'
+{"type": "function", "function": {
+  "name": "write_file",
+  "description": "Create or replace a file in the working directory with exactly the given content. Use it for any file longer than one line, such as source code. Missing directories are created.",
+  "parameters": {"type": "object", "required": ["path", "content"],
+    "properties": {
+      "path": {"type": "string", "description": "the file's path, relative to the working directory"},
+      "content": {"type": "string", "description": "the complete content of the file"}}}}}
+EOF
+    exit 0
+fi
+
+# The arguments are read twice below (path, then content), so keep them.
+# cat with no file name copies standard input. jq -r prints the path as plain
+# text, and "// empty" gives nothing when the field is missing.
+args=$(cat)
+path=$(jq -r '.path // empty' <<<"$args") || {
+    echo 'error: the arguments are not valid JSON. Send one JSON object with "path" and "content" strings.'
+    exit 1
+}
+if [[ -z $path ]]; then
+    echo "error: path is empty. Send the path of the file to write."
+    exit 1
+fi
+
+# Keep to the working directory: see read_file for how this check works.
+root=$(realpath -m .)
+target=$(realpath -m -- "$path")
+if [[ $target != "$root"/* ]]; then
+    echo "error: $path is outside the working directory. Use a path inside it."
+    exit 1
+fi
+if [[ -d $target ]]; then
+    echo "error: $path is a directory. Give the path of a file."
+    exit 1
+fi
+
+# dirname gives the directory the file goes in. mkdir -p creates it, with any
+# missing directory above it, and does nothing if it is already there.
+folder=$(dirname -- "$target")
+if ! mkdir -p -- "$folder"; then
+    echo "error: could not create the directory for $path."
+    exit 1
+fi
+
+# Write to a temporary file beside the target, then move it into place. mv
+# within one directory is a rename, which swaps the files in one step, so a
+# write that fails leaves any earlier file untouched.
+#   mktemp     create an empty file with a name nobody else is using
+#   jq -j      print the content with no newline added, so the file holds
+#              what the model sent (jq writes it as UTF-8)
+#   chmod      mktemp makes the file private to its owner; give it the old
+#              file's permissions, or the usual ones for a new file
+# For an existing file, chmod --reference copies its permissions. For a new
+# one, 0666 & ~umask is the usual permission: read and write for everyone,
+# minus what the umask setting takes away. printf '%o' prints that number in
+# the octal form chmod expects.
+tmp=$(mktemp -- "$folder/.write_file.XXXXXX") || { echo "error: could not write $path."; exit 1; }
+if ! jq -j '.content // ""' <<<"$args" >"$tmp"; then
+    rm -f -- "$tmp"
+    echo "error: could not write $path. Any earlier file is unchanged."
+    exit 1
+fi
+if [[ -e $target ]]; then
+    chmod --reference="$target" -- "$tmp"
+else
+    chmod "$(printf '%o' $((0666 & ~$(umask))))" -- "$tmp"
+fi
+if ! mv -f -- "$tmp" "$target"; then
+    rm -f -- "$tmp"
+    echo "error: could not write $path. Any earlier file is unchanged."
+    exit 1
+fi
+# Report what was done. wc -c counts the bytes in the file.
+echo "wrote $(wc -c <"$target") bytes to $path"

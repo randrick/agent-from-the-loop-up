@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# Pragmatic AI: An AI Agent From the Loop Up
+# https://github.com/randrick/agent-from-the-loop-up
+# Copyright (c) 2026 Ray Andrick
+# SPDX-License-Identifier: MIT
+# Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
+"""Tool: edit_file. Replace one exact piece of text in an existing file inside
+the working directory.
+
+The tool protocol (the same for every tool):
+  edit_file --schema   print this tool's description as JSON, then exit 0
+  edit_file < args     read {"path": ..., "old_text": ..., "new_text": ...} on
+                       standard input, make the change, report it, exit 0; or
+                       print "error: ..." and exit 1
+
+This tool is Python while the other file tools are bash. Finding exactly one
+occurrence of a piece of text and replacing it is logic: easy to get right in
+Python, easy to get subtly wrong with sed, whose patterns treat many
+characters as special. The protocol does not care: the loop sees a program
+that reads JSON and prints a result.
+"""
+import json
+import os
+import sys
+import tempfile
+
+# New to Python? docs/READING-PYTHON.md explains the syntax this file uses.
+
+# The description the loop passes to the model. "parameters" is a JSON Schema:
+# the loop checks every call against it before this tool runs.
+SCHEMA = {"type": "function", "function": {
+    "name": "edit_file",
+    "description": ("Change an existing file in the working directory by replacing one exact "
+                    "occurrence of old_text with new_text. old_text must appear exactly once in "
+                    "the file; include enough of the surrounding lines to make it unique. Use one "
+                    "call per change."),
+    "parameters": {"type": "object", "required": ["path", "old_text", "new_text"],
+                   "properties": {
+                       "path": {"type": "string",
+                                "description": "the file's path, relative to the working directory"},
+                       "old_text": {"type": "string",
+                                    "description": "the exact text to replace, character for character"},
+                       "new_text": {"type": "string", "description": "the text to put in its place"}}}}}
+
+
+def fail(message):
+    """Report a failure the way every tool does: on standard output, so the
+    model sees it, and with an exit code other than 0."""
+    print(f"error: {message}")
+    sys.exit(1)
+
+
+def main():
+    # Asked to describe itself: print the description and stop. sys.argv[1:]
+    # is the list of arguments after the program's own name.
+    if sys.argv[1:] == ["--schema"]:
+        print(json.dumps(SCHEMA))
+        return
+
+    # Read the arguments: one JSON object on standard input.
+    try:
+        args = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        fail('the arguments are not valid JSON. Send one JSON object with "path", '
+             '"old_text" and "new_text" strings.')
+    path, old, new = args.get("path"), args.get("old_text"), args.get("new_text")
+    if not path:
+        fail("path is empty. Send the path of the file to change.")
+    if old is None or new is None:
+        fail("old_text and new_text are both required.")
+    if old == "":
+        fail("old_text is empty. Send the exact text to replace.")
+
+    # Keep to the working directory. realpath resolves every "..", "." and
+    # symbolic link; the file is allowed only if the result is inside the
+    # working directory. root + os.sep is the working directory followed by a
+    # slash. The slash matters: without it, /work2 would pass as being inside
+    # /work.
+    root = os.path.realpath(os.getcwd())
+    target = os.path.realpath(os.path.join(root, path))
+    if not target.startswith(root + os.sep):
+        fail(f"{path} is outside the working directory. Use a path inside it.")
+    if not os.path.isfile(target):
+        fail(f"no such file: {path}. edit_file changes existing files; use write_file to create one.")
+
+    # newline="" reads and writes line endings exactly as they are.
+    # errors="surrogateescape" carries bytes that are not valid UTF-8 through
+    # unchanged, so an edit never damages the rest of the file.
+    with open(target, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        text = f.read()
+
+    # If every line in the file ends in CRLF (Windows style), the model's text
+    # almost certainly uses plain LF. Convert it so that it can match.
+    if "\r\n" in text and "\n" not in text.replace("\r\n", ""):
+        old = old.replace("\r\n", "\n").replace("\n", "\r\n")
+        new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+
+    # How many times old_text occurs in the file. It must be exactly once.
+    count = text.count(old)
+    if count == 0:
+        fail(f"old_text was not found in {path}. Read the file and copy the text exactly.")
+    if count > 1:
+        fail(f"old_text occurs {count} times in {path}. Include more of the surrounding "
+             f"text so that it occurs once.")
+
+    # Build the new content as bytes before touching the file. Text that
+    # cannot be written as UTF-8, such as half of a surrogate pair, fails
+    # here, while the file is still as it was.
+    try:
+        data = text.replace(old, new, 1).encode("utf-8", errors="surrogateescape")
+    except UnicodeEncodeError:
+        fail("new_text holds characters that cannot be written as UTF-8. Send plain text.")
+
+    # Write the new content to a temporary file beside the original, then
+    # move it into place with os.replace, which swaps the two in one step.
+    # If anything fails, the original is untouched.
+    #   tempfile.mkstemp   create an empty file with a name nobody else is
+    #                      using, and hand back an open handle to it
+    #   "wb"               write bytes, exactly as given
+    #   raise              after removing the temporary file, pass the error
+    #                      on to the handler below, which reports it
+    folder = os.path.dirname(target)
+    try:
+        fd, temp = tempfile.mkstemp(dir=folder, prefix=".edit_file.")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(temp, os.stat(target).st_mode & 0o7777)  # keep the file's permissions
+            os.replace(temp, target)
+        except BaseException:
+            os.unlink(temp)
+            raise
+    except OSError as e:
+        fail(f"could not write {path} ({e.strerror}). The file is unchanged.")
+    print(f"edited {path}: replaced {len(old)} characters with {len(new)}")
+
+
+# Run main() when this file is run as a program.
+if __name__ == "__main__":
+    main()

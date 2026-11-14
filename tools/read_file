@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Pragmatic AI: An AI Agent From the Loop Up
+# https://github.com/randrick/agent-from-the-loop-up
+# Copyright (c) 2026 Ray Andrick
+# SPDX-License-Identifier: MIT
+# Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
+#
+# Tool: read_file. Return the content of one file inside the working directory,
+# at most its first 64 KB.
+#
+# The tool protocol (the same for every tool):
+#   read_file --schema    print this tool's description as JSON, then exit 0
+#   read_file < args      read {"path": "..."} on standard input, print the
+#                         file (at most 64 KB), exit 0; or print "error: ..."
+#                         and exit 1
+#
+# Working only inside the working directory is part of what this tool is, the
+# way reading a file and never deleting one is. It is not a security boundary:
+# the run_command tool can still read any file in the container.
+
+# New to bash? docs/READING-BASH.md explains the syntax this file uses.
+
+# -u: an unset variable is an error. pipefail: a pipeline fails if any part of
+# it fails.
+set -uo pipefail
+
+limit=65536    # 64 KB
+
+# Asked to describe itself: print the description and stop.
+if [[ ${1:-} == --schema ]]; then
+    cat <<'EOF'
+{"type": "function", "function": {
+  "name": "read_file",
+  "description": "Return the content of a file in the working directory. Returns at most the first 64 KB.",
+  "parameters": {"type": "object", "required": ["path"],
+    "properties": {"path": {"type": "string", "description": "the file's path, relative to the working directory"}}}}}
+EOF
+    exit 0
+fi
+
+# Read the path from the arguments on standard input. jq -r prints it as
+# plain text. "// empty" gives nothing when the field is missing.
+path=$(jq -r '.path // empty') || {
+    echo 'error: the arguments are not valid JSON. Send one JSON object with a "path" string.'
+    exit 1
+}
+if [[ -z $path ]]; then
+    echo "error: path is empty. Send the path of the file to read."
+    exit 1
+fi
+
+# Keep to the working directory. realpath turns both paths into absolute ones
+# with every "..", "." and symbolic link resolved (-m: the path need not
+# exist). The file is allowed only if what remains starts with the working
+# directory, so "../secret" and a link that points outside are both refused.
+# "$root"/* is the working directory, a slash, then anything. The slash
+# matters: without it, /work2 would pass as being inside /work.
+root=$(realpath -m .)
+target=$(realpath -m -- "$path")
+if [[ $target != "$root"/* ]]; then
+    echo "error: $path is outside the working directory. Use a path inside it."
+    exit 1
+fi
+if [[ ! -f $target ]]; then
+    echo "error: no such file: $path. Check the path."
+    exit 1
+fi
+
+# Print the first 64 KB, and say so when the file is longer, so the model
+# does not take part of a file for the whole of it.
+#   head -c N     print at most the first N bytes
+#   stat -c %s    print the file's size in bytes
+#   printf        print text with each %d replaced by a number
+if ! head -c "$limit" -- "$target"; then
+    echo "error: could not read $path."
+    exit 1
+fi
+size=$(stat -c %s -- "$target")
+if [[ $size -gt $limit ]]; then
+    printf '\n[read_file: cut off at %d bytes; the file has %d]\n' "$limit" "$size"
+fi

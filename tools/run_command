@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Pragmatic AI: An AI Agent From the Loop Up
+# https://github.com/randrick/agent-from-the-loop-up
+# Copyright (c) 2026 Ray Andrick
+# SPDX-License-Identifier: MIT
+# Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
+#
+# Tool: run_command. Run one shell command in the working directory and return what it
+# printed, output and error output together.
+#
+# Setting: RUN_COMMAND_TIMEOUT, the seconds a command may run (default 60).
+#
+# Every tool speaks the same small protocol with the loop:
+#
+#   run_command --schema   print this tool's description as JSON, then exit 0
+#   run_command < args     read the arguments as one JSON object on standard
+#                          input, for example {"command": "ls -l"}, do the
+#                          work, print the result on standard output and exit
+#                          with the tool's verdict (0 means it worked)
+#
+# A failure is reported on standard output, starting with "error:", so that
+# the model reads it and can correct the call.
+
+# New to bash? docs/READING-BASH.md explains the syntax this file uses.
+
+# -u: an unset variable is an error. pipefail: a pipeline fails if any part of
+# it fails. No -e: the command's own exit code is the result, not a crash.
+set -uo pipefail
+
+# The time limit in seconds: RUN_COMMAND_TIMEOUT if it is set, otherwise 60.
+limit=${RUN_COMMAND_TIMEOUT:-60}
+
+# Asked to describe itself: print the description and stop. ${1:-} is the
+# first argument, or nothing if there is none.
+if [[ ${1:-} == --schema ]]; then
+    # The description the loop passes to the model. "parameters" is a JSON
+    # Schema: the loop checks every call against it before this tool runs.
+    cat <<'EOF'
+{"type": "function", "function": {
+  "name": "run_command",
+  "description": "Run a shell command with bash in the working directory. Returns what the command printed, output and error output together. Each call starts a new shell, so a cd or a variable does not carry over to the next call. The command gets no input, and is stopped after 60 seconds.",
+  "parameters": {"type": "object", "required": ["command"],
+    "properties": {"command": {"type": "string", "description": "the shell command to run"}}}}}
+EOF
+    exit 0
+fi
+
+# Read the command from the arguments on standard input. jq -r prints it as
+# plain text. "// empty" gives nothing when the field is missing.
+cmd=$(jq -r '.command // empty') || {
+    echo 'error: the arguments are not valid JSON. Send one JSON object with a "command" string.'
+    exit 1
+}
+if [[ -z $cmd ]]; then
+    echo "error: command is empty. Send the shell command to run."
+    exit 1
+fi
+
+# Run it. The time limit is the operating system's timeout program, not code
+# in this script:
+#   timeout 60          after 60 seconds, ask the command to end (SIGTERM)
+#   --kill-after=5      if it is still running 5 seconds later, kill it
+#                       (SIGKILL, which cannot be ignored)
+#   </dev/null          no input: a command that reads input gets
+#                       end-of-file at once, so it cannot wait for input
+#                       and hang the loop
+#   2>&1                error output joins standard output, so the model sees
+#                       both, in the order they were printed
+# A process the command leaves running in the background is not stopped.
+# EPOCHREALTIME is the time now, in seconds and microseconds.
+# ${EPOCHREALTIME/./} removes the dot, which leaves the time as a whole
+# number of microseconds, so plain arithmetic can subtract one from another.
+start=${EPOCHREALTIME/./}
+timeout --kill-after=5 "$limit" bash -c "$cmd" </dev/null 2>&1
+# Keep the command's exit code before another command replaces $?.
+rc=$?
+elapsed=$(( ${EPOCHREALTIME/./} - start ))    # microseconds
+
+# timeout exits with 124 when it stopped the command, and with 137 when it had
+# to kill it. A command can exit with those codes by itself, so the time it
+# ran decides whether the limit was reached.
+if [[ $rc -eq 124 || $rc -eq 137 ]] && (( elapsed >= limit * 1000000 )); then
+    echo "error: the command was stopped after $limit seconds. Run something that finishes sooner, or split the work into smaller steps."
+fi
+# The command's exit code is this tool's exit code.
+exit $rc

@@ -46,7 +46,7 @@ A call that fails a check is never run, and its error goes back to the model as 
 | File | Role |
 |---|---|
 | `loop.py` | The loop. Python, standard library only. |
-| `tools/bash` | Tool: run a shell command. Bash. |
+| `tools/run_command` | Tool: run a shell command. Bash. |
 | `tools/read_file` | Tool: return the content of a file. Bash. |
 | `tools/write_file` | Tool: create or overwrite a file. Bash. |
 | `tools/edit_file` | Tool: replace one exact piece of text in a file. Python. |
@@ -68,6 +68,7 @@ A call that fails a check is never run, and its error goes back to the model as 
 | `LLM_API_KEY` | API key | none |
 | `LLM_REASONING_EFFORT` | How much the model thinks before it answers | `none`. An empty value leaves the field out of the request. |
 | `TOOLS_DIR` | The directory the loop loads its tools from | the `tools` directory beside `loop.py` |
+| `RUN_COMMAND_TIMEOUT` | Read by the `run_command` tool: seconds a command may run | `60` |
 
 ### A tool
 
@@ -89,13 +90,13 @@ tool < arguments    read the arguments as one JSON object on standard input,
 
 ### Loading tools
 
-At startup the loop runs every executable file in the tools directory with `--schema`. The loop stops with an error if a tool fails to describe itself, if its description is not valid, or if two tools claim one name. It does not start with a tool it cannot describe to the model.
+At startup the loop runs every executable file in the tools directory with `--schema`. A tool has 10 seconds to print its description and exit 0. The loop stops with an error if the tools directory is missing or holds no tools, if a tool fails to describe itself, or if its description is not valid. A failing tool's own standard error is shown in the message. A valid description is a function with a name, a description and parameters of `"type": "object"`, whose `properties`, if present, map each argument to a JSON Schema, and whose `required`, if present, is a list of argument names. A tool's name must equal its file name, and two files in one directory cannot share a name, so two tools never claim one name. It does not start with a tool it cannot describe to the model.
 
 ### Checking a call
 
 Before a tool runs, the loop checks the call against the tool's description:
 
-- The arguments must be a JSON object.
+- The arguments must be a JSON object. Missing arguments (`null` or an empty string) count as an empty object, because models send that for a tool that takes no arguments.
 - Every argument the description marks as required must be present.
 - Every argument must be one the description names.
 - Every argument must have the type the description gives it.
@@ -115,32 +116,35 @@ The result of a call goes back to the model as one message:
 - `role` is `tool`.
 - `tool_call_id` is the id of the call it answers.
 - `content` is `exit N` on the first line, where N is the tool's exit code, followed by what the tool printed.
-- If a tool fails and prints nothing, the loop adds "the tool failed and gave no reason", so the model never gets a bare exit code.
+- If a tool fails and prints nothing, or only spaces, the loop adds "the tool failed and gave no reason", so the model never gets a bare exit code.
+- A tool killed by a signal shows a negative exit code, the signal's number, as in `exit -9`.
 - For a call that failed a check, `content` is the error and no tool ran.
+- If the tool could not be started at all, `content` is `error: X could not be started (...)`, with no `exit N` line.
 
 ### Out of the loop
 
 - The model's final answer goes to standard output.
-- Each call goes to standard error before it runs, as the tool's name and its arguments.
+- Each call goes to standard error before it runs: `+`, the tool's name and its arguments. A call that fails a check is shown with `!` in place of `+`, followed by `(refused)`, and does not run.
 - Exit code 0: the model gave a final answer.
 - Exit code 1: the request to the LLM failed, or the model sent two empty replies in a row.
-- Exit code 2: no request was given.
-- Exit code 3: a tool could not be loaded.
+- Exit code 2: no request was given, or more than one argument.
+- Exit code 3: the tools directory is missing or holds no tools, or a tool could not be loaded.
+- Exit code 130: stopped with Ctrl-C.
 
 ## The four tools
 
 | Tool | Arguments | What it does | Its own limits |
 |---|---|---|---|
-| `bash` | `command` | Runs the command with `bash -c`, with no input. Returns its output and error output together. | Stops the command after 60 seconds. |
-| `read_file` | `path` | Returns the file's content. | Only files inside the working directory. Returns at most the first 64 KB. |
-| `write_file` | `path`, `content` | Creates the file, or replaces it, with exactly that content. Creates missing directories. | Only files inside the working directory. |
-| `edit_file` | `path`, `old_text`, `new_text` | Replaces one exact occurrence of `old_text` with `new_text`. Fails if `old_text` is missing or occurs more than once. | Only existing files inside the working directory. |
+| `run_command` | `command` | Runs the command with `bash -c`, with no input. Returns its output and error output together. | Stops the command after 60 seconds (`RUN_COMMAND_TIMEOUT`), and kills it 5 seconds later if it ignores that. Says so in its result only when the limit was reached. Does not stop a process the command leaves in the background. |
+| `read_file` | `path` | Returns the file's content. | Only files inside the working directory. Returns at most the first 64 KB, and says so when it cuts a file off. |
+| `write_file` | `path`, `content` | Creates the file, or replaces it, with exactly that content. Creates missing directories. Writes a temporary file and moves it into place, so a failed write leaves any earlier file as it was. | Only files inside the working directory. |
+| `edit_file` | `path`, `old_text`, `new_text` | Replaces one exact occurrence of `old_text` with `new_text`. Fails if `old_text` is missing or occurs more than once. Like `write_file`, replaces the file in one step, so a failed edit leaves it as it was. | Only existing files inside the working directory. |
 
-`bash` can do everything the other three do. The three file tools exist for control: a call to `read_file` tells the loop what is being done and to which file.
+`run_command` can do everything the other three do. The three file tools exist for control: a call to `read_file` tells the loop what is being done and to which file.
 
 The file tools work only inside the working directory. That boundary is part of what each tool is, in the same way that `read_file` reads a file and never deletes one. It is the tool's contract. Whether the agent may use a tool at all is policy, which the loop decides, and that arrives in a later article.
 
-The boundary protects nothing at this stage, because `bash` can still reach every file in the container.
+The boundary protects nothing at this stage, because `run_command` can still reach every file in the container.
 
 ## Decisions
 
@@ -157,7 +161,8 @@ The boundary protects nothing at this stage, because `bash` can still reach ever
 | Calls in one reply run in order, one at a time. | A later call may depend on an earlier one. |
 | A failed call does not stop the calls after it. | Each result is information for the model. |
 | An empty reply gets one more try. | It is usually a slip by the model. Two in a row means the run is not going anywhere. |
-| Four tools to start. | `bash` runs things. The three file tools make reading, creating and changing a file into actions the loop can name. Other tools arrive with the article that needs them. |
+| The tool that runs commands is named `run_command`. | At stage 0 it was `bash`, a name that existed only inside the loop. A tool is now a file, and a file named `bash` could be mistaken for the shell, or run in its place. |
+| Four tools to start. | `run_command` runs things. The three file tools make reading, creating and changing a file into actions the loop can name. Other tools arrive with the article that needs them. |
 | The file tools are bash, except `edit_file`. | Returning or writing a file is glue. Exact replacement of arbitrary text is logic. |
 | The file tools stay inside the working directory. | It is part of each tool's contract: a named tool does what its name says and no more. Policy, which decides whether a tool may be used at all, belongs to the loop and arrives later. |
 | A tool reports its own failure in its result. | The model corrects itself from the error text. A crash dump stays out of the conversation. |
@@ -167,6 +172,8 @@ The boundary protects nothing at this stage, because `bash` can still reach ever
 
 Stage 1 exists to show how tools work. Real work needs the stages that follow.
 
+This section lists the gaps a later article closes. Smaller bugs I know about are listed in [KNOWN-BUGS.md](KNOWN-BUGS.md).
+
 Closed since stage 0:
 
 - The loop could not tell one action from another. Each call now names its tool.
@@ -174,29 +181,35 @@ Closed since stage 0:
 - Only the first tool call in a reply was kept. Every call is now handled.
 - An unreadable tool call looked like a final answer. It is now reported back to the model.
 - A size limit of about 128 KB on the conversation. The Python loop does not pass the conversation on a command line.
-- No time limit on a command. The `bash` tool stops a command after 60 seconds.
+- No time limit on a command. The `run_command` tool stops a command after 60 seconds.
 
 Open at stage 1:
 
 | Limit | What happens | Addressed in |
 |---|---|---|
-| A `bash` call is still a free-form shell string. | The loop knows the call is to `bash`. It does not know what the command does. | Policy |
-| The model can skip the named tools. | Nothing stops it doing all its file work through `bash`. | Policy |
+| A `run_command` call is still a free-form shell string. | The loop knows the call is to `run_command`. It does not know what the command does. | Policy |
+| The model can skip the named tools. | Nothing stops it doing all its file work through `run_command`. | Policy |
 | No approval. | The loop runs every well-formed call the model asks for. | Policy |
 | No step limit. | A model that never gives a final answer keeps the loop running until someone stops it. | Policy |
 | Nothing is written down. | The conversation exists only while the loop runs. | The record |
 | The conversation grows with every step. | Every reply and every tool result is added. Nothing shortens it, so a long run stops fitting in the model's context. | The context view |
 | Nothing carries over between runs. | The next run starts with no knowledge of this one. | Memory |
-| Tools share the loop's container. | They run as root inside it. They can read the loop's settings, API key included. They share the container's network. With the Linux run command that is the host's network, so they can reach any service listening on the machine. Nothing limits their CPU, memory or disk use. | The sandbox |
-| The file tools' boundary protects nothing yet. | `bash` can read and write every file in the container, so keeping the file tools inside the working directory limits only those three tools. | The sandbox |
+| Tools share the loop's container. | They run as root inside it, so `run_command` can install any package with `apt-get install`, or download and run any program. They can read the loop's settings, API key included. They share the container's network. With the Linux run command that is the host's network, so they can reach any service listening on the machine. Under rootless Docker, the host network is Docker's own network namespace: they reach the ports your other containers publish, but not services that listen only on the machine itself. Nothing limits their CPU, memory or disk use. | The sandbox |
+| The file tools' boundary protects nothing yet. | `run_command` can read and write every file in the container, so keeping the file tools inside the working directory limits only those three tools. | The sandbox |
 | The volume keeps its files. | Files from earlier runs stay in the working directory until the volume is deleted. | The sandbox |
 | The answer is not checked. | Whatever the model says last is printed. | Monitors |
 | Nothing judges the model. | The live check confirms that a model can call a tool. Nothing tells a good model from a poor one. | Choosing the model |
 | Checking a call is shallow. | The loop checks that arguments are present and of the right type. It does not judge their values. | Not assigned yet |
 | No time limit or retry on the LLM request. | A request that hangs, hangs the loop. One failed request ends the run. | Not assigned yet |
 | Tool output is held in memory. | A tool that never stops printing grows the loop's memory until the tool ends or is stopped. | Not assigned yet |
+| Only `run_command` has a time limit. | A tool that hangs, hangs the loop. The loop's only limit on a tool is the 10 seconds it gives each tool to describe itself at startup. | Policy |
+| A reply cut off by the model's output limit is taken as the final answer. | The loop ignores why the model stopped, so half an answer is printed as if it were whole. | Not assigned yet |
+| One call's output goes into the conversation whole. | Only `read_file` caps what it returns. A `run_command` call that prints 30 MB adds 30 MB to every later request. | The context view |
+| Call ids are not made unique. | A call the model sends without an id gets an invented one, which can collide with a real one. | Not assigned yet |
+| A hard link crosses the file tools' boundary. | A hard link inside the working directory to a file outside it can be read and edited. | The sandbox |
+| Ctrl-C leaves a running command behind outside a container. | The loop exits and the `run_command` tool's command runs on until its time limit. Inside the container, the container's exit ends it. | Not assigned yet |
 | A background process blocks the loop. | If a command starts a process in the background, the loop waits until that process exits or closes its output. | Not assigned yet |
-| Each `bash` call runs in a fresh shell. | A `cd` or a variable set by one call is gone in the next. | Not assigned yet |
+| Each `run_command` call runs in a fresh shell. | A `cd` or a variable set by one call is gone in the next. | Not assigned yet |
 | Text sent with a tool call is not shown. | It goes into the conversation. The reader sees only the call. | Not assigned yet |
 | Output that is not text is altered. | Bytes that are not valid UTF-8 are replaced before the output reaches the model. | Not assigned yet |
 | Tested on Linux only. | The macOS and Windows run command has not been tested. | Not assigned yet |
