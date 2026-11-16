@@ -8,8 +8,6 @@
 # Tool: run_command. Run one shell command in the working directory and return what it
 # printed, output and error output together.
 #
-# Setting: RUN_COMMAND_TIMEOUT, the seconds a command may run (default 60).
-#
 # Every tool speaks the same small protocol with the loop:
 #
 #   run_command --schema   print this tool's description as JSON, then exit 0
@@ -27,9 +25,6 @@
 # it fails. No -e: the command's own exit code is the result, not a crash.
 set -uo pipefail
 
-# The time limit in seconds: RUN_COMMAND_TIMEOUT if it is set, otherwise 60.
-limit=${RUN_COMMAND_TIMEOUT:-60}
-
 # Asked to describe itself: print the description and stop. ${1:-} is the
 # first argument, or nothing if there is none.
 if [[ ${1:-} == --schema ]]; then
@@ -38,7 +33,7 @@ if [[ ${1:-} == --schema ]]; then
     cat <<'EOF'
 {"type": "function", "function": {
   "name": "run_command",
-  "description": "Run a shell command with bash in the working directory. Returns what the command printed, output and error output together. Each call starts a new shell, so a cd or a variable does not carry over to the next call. The command gets no input, and is stopped after 60 seconds.",
+  "description": "Run a shell command with bash in the working directory. Returns what the command printed, output and error output together. Each call starts a new shell, so a cd or a variable does not carry over to the next call. The command gets no input.",
   "parameters": {"type": "object", "required": ["command"],
     "properties": {"command": {"type": "string", "description": "the shell command to run"}}}}}
 EOF
@@ -56,31 +51,15 @@ if [[ -z $cmd ]]; then
     exit 1
 fi
 
-# Run it. The time limit is the operating system's timeout program, not code
-# in this script:
-#   timeout 60          after 60 seconds, ask the command to end (SIGTERM)
-#   --kill-after=5      if it is still running 5 seconds later, kill it
-#                       (SIGKILL, which cannot be ignored)
-#   </dev/null          no input: a command that reads input gets
-#                       end-of-file at once, so it cannot wait for input
-#                       and hang the loop
-#   2>&1                error output joins standard output, so the model sees
-#                       both, in the order they were printed
-# A process the command leaves running in the background is not stopped.
-# EPOCHREALTIME is the time now, in seconds and microseconds.
-# ${EPOCHREALTIME/./} removes the dot, which leaves the time as a whole
-# number of microseconds, so plain arithmetic can subtract one from another.
-start=${EPOCHREALTIME/./}
-timeout --kill-after=5 "$limit" bash -c "$cmd" </dev/null 2>&1
-# Keep the command's exit code before another command replaces $?.
-rc=$?
-elapsed=$(( ${EPOCHREALTIME/./} - start ))    # microseconds
-
-# timeout exits with 124 when it stopped the command, and with 137 when it had
-# to kill it. A command can exit with those codes by itself, so the time it
-# ran decides whether the limit was reached.
-if [[ $rc -eq 124 || $rc -eq 137 ]] && (( elapsed >= limit * 1000000 )); then
-    echo "error: the command was stopped after $limit seconds. Run something that finishes sooner, or split the work into smaller steps."
-fi
-# The command's exit code is this tool's exit code.
-exit $rc
+# Run it.
+#   bash -c "$cmd"   a new shell runs the command
+#   </dev/null       no input: a command that reads input gets end-of-file
+#                    at once, so it cannot wait for input and hang the loop
+#   2>&1             error output joins standard output, so the model sees
+#                    both, in the order they were printed
+# There is no time limit. A command that never finishes holds the loop until
+# it is stopped.
+bash -c "$cmd" </dev/null 2>&1
+# The command's exit code is this tool's exit code. exit with no number
+# exits with the code of the last command.
+exit

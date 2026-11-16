@@ -68,7 +68,6 @@ A call that fails a check is never run, and its error goes back to the model as 
 | `LLM_API_KEY` | API key | none |
 | `LLM_REASONING_EFFORT` | How much the model thinks before it answers | `none`. An empty value leaves the field out of the request. |
 | `TOOLS_DIR` | The directory the loop loads its tools from | the `tools` directory beside `loop.py` |
-| `RUN_COMMAND_TIMEOUT` | Read by the `run_command` tool: seconds a command may run | `60` |
 
 ### A tool
 
@@ -135,8 +134,8 @@ The result of a call goes back to the model as one message:
 
 | Tool | Arguments | What it does | Its own limits |
 |---|---|---|---|
-| `run_command` | `command` | Runs the command with `bash -c`, with no input. Returns its output and error output together. | Stops the command after 60 seconds (`RUN_COMMAND_TIMEOUT`), and kills it 5 seconds later if it ignores that. Says so in its result only when the limit was reached. Does not stop a process the command leaves in the background. |
-| `read_file` | `path` | Returns the file's content. | Only files inside the working directory. Returns at most the first 64 KB, and says so when it cuts a file off. |
+| `run_command` | `command` | Runs the command with `bash -c`, with no input. Returns its output and error output together. | None. Nothing limits how long a command runs, and a process the command leaves in the background is not stopped. |
+| `read_file` | `path` | Returns the file's content, whole. | Only files inside the working directory. |
 | `write_file` | `path`, `content` | Creates the file, or replaces it, with exactly that content. Creates missing directories. Writes a temporary file and moves it into place, so a failed write leaves any earlier file as it was. | Only files inside the working directory. |
 | `edit_file` | `path`, `old_text`, `new_text` | Replaces one exact occurrence of `old_text` with `new_text`. Fails if `old_text` is missing or occurs more than once. Like `write_file`, replaces the file in one step, so a failed edit leaves it as it was. | Only existing files inside the working directory. |
 
@@ -181,7 +180,6 @@ Closed since stage 0:
 - Only the first tool call in a reply was kept. Every call is now handled.
 - An unreadable tool call looked like a final answer. It is now reported back to the model.
 - A size limit of about 128 KB on the conversation. The Python loop does not pass the conversation on a command line.
-- No time limit on a command. The `run_command` tool stops a command after 60 seconds.
 
 Open at stage 1:
 
@@ -202,13 +200,13 @@ Open at stage 1:
 | Checking a call is shallow. | The loop checks that arguments are present and of the right type. It does not judge their values. | Not assigned yet |
 | No time limit or retry on the LLM request. | A request that hangs, hangs the loop. One failed request ends the run. | Not assigned yet |
 | Tool output is held in memory. | A tool that never stops printing grows the loop's memory until the tool ends or is stopped. | Not assigned yet |
-| Only `run_command` has a time limit. | A tool that hangs, hangs the loop. The loop's only limit on a tool is the 10 seconds it gives each tool to describe itself at startup. | Policy |
+| No time limit on a tool. | A tool that never finishes, such as a command that runs forever, holds the loop until someone stops it. The loop's only limit on a tool is the 10 seconds it gives each tool to describe itself at startup. | The sandbox |
 | A reply cut off by the model's output limit is taken as the final answer. | The loop ignores why the model stopped, so half an answer is printed as if it were whole. | Not assigned yet |
-| One call's output goes into the conversation whole. | Only `read_file` caps what it returns. A `run_command` call that prints 30 MB adds 30 MB to every later request. | The context view |
+| One call's output goes into the conversation whole. | A `read_file` call on a 30 MB file, or a `run_command` call that prints 30 MB, adds 30 MB to every later request. | The context view |
 | Call ids are not made unique. | A call the model sends without an id gets an invented one, which can collide with a real one. | Not assigned yet |
 | A hard link crosses the file tools' boundary. | A hard link inside the working directory to a file outside it can be read and edited. | The sandbox |
-| Ctrl-C leaves a running command behind outside a container. | The loop exits and the `run_command` tool's command runs on until its time limit. Inside the container, the container's exit ends it. | Policy |
-| A background process blocks the loop. | If a command starts a process in the background, the loop waits until that process exits or closes its output. | Policy |
+| Ctrl-C leaves a running command behind outside a container. | The loop exits and the `run_command` tool's command runs on until it ends by itself. Inside the container, the container's exit ends it. | The sandbox |
+| A background process blocks the loop. | If a command starts a process in the background, the loop waits until that process exits or closes its output. | The sandbox |
 | Each `run_command` call runs in a fresh shell. | A `cd` or a variable set by one call is gone in the next. | Not assigned yet |
 | Text sent with a tool call is not shown. | It goes into the conversation. The reader sees only the call. | Not assigned yet |
 | Output that is not text is altered. | Bytes that are not valid UTF-8 are replaced before the output reaches the model. | Not assigned yet |

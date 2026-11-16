@@ -10,7 +10,7 @@ Every entry has a decision:
 - **A later stage addresses it.** The code involved is replaced or wrapped by a later article.
 - **Won't fix.** Intended behaviour, or not worth a line of code at this stage.
 
-When a bug is fixed, it moves to "Fixed" at the tag that fixes it.
+When a bug is fixed, it moves to "Fixed" at the tag that fixes it. A number, once given, is never reused, so an entry removed with its code leaves a gap.
 
 ## Fix later
 
@@ -21,7 +21,6 @@ When a bug is fixed, it moves to "Fixed" at the tag that fixes it.
 | 3 | A command that starts with `-` is read as an option to bash. The command `-c` gives "option requires an argument". | `tools/run_command` |
 | 4 | Some error texts mislead. The path `.` is reported as outside the working directory. A directory is reported as "no such file". | the file tools |
 | 5 | `write_file` with the path `newdir/` writes a file named `newdir`. | `tools/write_file` |
-| 6 | `read_file` can cut a multi-byte character in half at its 64 KB limit. The model gets a replacement character. | `tools/read_file` |
 | 7 | `edit_file` counts matches without overlap, so `aa` in `aaa` counts as one match and is replaced. | `tools/edit_file` |
 | 8 | When an argument has the wrong type, the error message calls `true` a "number". | `loop.py` |
 | 9 | The argument check accepts `NaN` and infinity as numbers and passes them to the tool. It refuses `1.0` for an integer. | `loop.py` |
@@ -36,9 +35,9 @@ When a bug is fixed, it moves to "Fixed" at the tag that fixes it.
 
 | # | Bug | Where | Addressed in |
 |---|---|---|---|
-| 16 | The 60-second limit does not cover a process a command leaves in the background. `sleep 8 &` holds the loop for 8 seconds. | `tools/run_command` | Policy |
-| 17 | Outside a container, Ctrl-C ends the loop and leaves the `run_command` tool's command running, for up to 65 seconds. Inside the container, the container's exit ends it. | `loop.py`, `tools/run_command` | Policy |
-| 18 | One call's output goes into the conversation whole. A `run_command` call that prints 30 MB adds 30 MB to every later request. | `loop.py` | The context view |
+| 16 | A process a command leaves in the background holds the loop until it exits. `sleep 8 &` holds the loop for 8 seconds. | `loop.py`, `tools/run_command` | The sandbox |
+| 17 | Outside a container, Ctrl-C ends the loop and leaves the `run_command` tool's command running until it ends by itself. Inside the container, the container's exit ends it. | `loop.py`, `tools/run_command` | The sandbox |
+| 18 | One call's output goes into the conversation whole. A `read_file` call on a 30 MB file, or a `run_command` call that prints 30 MB, adds 30 MB to every later request. | `loop.py` | The context view |
 | 19 | A hard link inside the working directory to a file outside it can be read and edited. | the file tools | The sandbox |
 
 ## Won't fix

@@ -508,28 +508,16 @@ class TestTools(LoopTest):
             self.assertIn("outside the working directory", out, name)
         self.assertEqual(Path(sibling, "f.txt").read_text(), "a")
 
-    def run_command(self, command):
-        """Run the run_command tool with a 1-second limit."""
-        proc = subprocess.run([str(TOOLS / "run_command")], input=json.dumps({"command": command}),
-                              cwd=self.work, capture_output=True, text=True, timeout=30,
-                              env={**os.environ, "RUN_COMMAND_TIMEOUT": "1"})
-        return proc.returncode, proc.stdout
-
-    def test_run_command_time_limit(self):
-        rc, out = self.run_command("sleep 5")
+    def test_run_command_returns_the_command_exit_code(self):
+        rc, out = run_tool(self.work, "run_command", {"command": "echo hi; exit 124"})
         self.assertEqual(rc, 124)
-        self.assertIn("error: the command was stopped after 1 seconds", out)
+        self.assertEqual(out, "hi\n")
 
-    def test_run_command_kills_a_command_that_ignores_the_limit(self):
-        # The command ignores the polite signal, so it is killed 5 seconds later.
-        rc, out = self.run_command("trap '' TERM; sleep 30")
-        self.assertEqual(rc, 137)
-        self.assertIn("error: the command was stopped after 1 seconds", out)
-
-    def test_run_command_exit_124_is_not_a_timeout(self):
-        rc, out = self.run_command("exit 124")
-        self.assertEqual(rc, 124)
-        self.assertNotIn("stopped", out)
+    def test_run_command_gives_no_input(self):
+        # cat reads standard input. It gets end-of-file at once, so it ends.
+        rc, out = run_tool(self.work, "run_command", {"command": "cat; echo done"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "done\n")
 
     def test_failed_edit_leaves_the_file(self):
         f = Path(self.work) / "keep.txt"
@@ -571,11 +559,11 @@ class TestTools(LoopTest):
         self.assertEqual(rc, 1)
         self.assertTrue(out.startswith("error: no such file: nope.txt"))
 
-    def test_read_is_cut_at_64_kb(self):
+    def test_read_returns_the_whole_file(self):
         (Path(self.work) / "big").write_text("x" * 70000)
         rc, out = run_tool(self.work, "read_file", {"path": "big"})
         self.assertEqual(rc, 0)
-        self.assertTrue(out.startswith("x" * 65536 + "\n[read_file: cut off at 65536 bytes"))
+        self.assertEqual(out, "x" * 70000)
 
     def test_edit(self):
         f = Path(self.work) / "e.txt"

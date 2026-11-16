@@ -43,7 +43,6 @@ The loop reads its settings from the environment:
 | `LLM_API_KEY` | API key, if the service needs one | none |
 | `LLM_REASONING_EFFORT` | How much the model "thinks" before it answers | `none` (thinking off) |
 | `TOOLS_DIR` | The directory the loop loads its tools from | the `tools` directory beside `loop.py` |
-| `RUN_COMMAND_TIMEOUT` | Seconds the `run_command` tool lets a command run | `60` |
 
 Thinking is off by default because Ollama is much faster that way with the model I use, and these examples do not need it. The loop sends `reasoning_effort: "none"` with every request. Some services reject that field for some models. If yours does, set `LLM_REASONING_EFFORT` to an empty string and the loop leaves the field out.
 
@@ -125,7 +124,7 @@ docs/READING-PYTHON.md  the Python used in this repo, for readers new to it
 What the flags do:
 
 - `--rm` deletes the container when the loop ends.
-- `--init` runs a small init process as the container's first process, so `docker stop` works and finished processes are cleaned up. Ctrl-C stops the loop with or without it. When the loop stops, the container exits, and that ends any command still running. (Run outside a container, the loop leaves a running command behind, until the `run_command` tool's time limit stops it.) The `run_command` tool stops a command after 60 seconds, or kills it 5 seconds later if it ignores the request. A process left running in the background is not stopped.
+- `--init` runs a small init process as the container's first process, so `docker stop` works and finished processes are cleaned up. Ctrl-C stops the loop with or without it. When the loop stops, the container exits, and that ends any command still running. (Run outside a container, the loop leaves a running command behind.) Nothing limits how long a command runs at this stage.
 - `-v stage1:/work` gives the loop a Docker volume named `stage1` as its working directory. The model's files land there and outlive the container. None of your own files are mounted into the container.
 - On Linux, `--network host` lets the container reach Ollama on `localhost`. It also lets the model's commands reach any other service listening on your machine. With rootless Docker, "host" is Docker's own network namespace, so the commands reach the ports your other containers publish, but not services that listen only on the machine itself.
 
@@ -216,7 +215,7 @@ There are two kinds. Both run in the same container image as the loop.
 docker run --rm --entrypoint /tests/test_loop.py loop-up
 ```
 
-The last lines should read `Ran 60 tests` and `OK`.
+The last lines should read `Ran 59 tests` and `OK`.
 
 **Live check.** This sends one trivial request through your real LLM. It confirms your setup meets the prerequisites: the API can be reached, the model exists and the model can call a tool by name. It checks only that the loop completed, because a real model words its answer differently every run.
 
@@ -241,7 +240,7 @@ The last line should read `Live check passed.`
 - **`loop.py: request failed: HTTP` followed by a status code and a message**: the LLM service refused the request, and the message is its reason. The common ones are a model name it does not know (pull the model, or check `LLM_MODEL`), a model that does not support tool calls (choose one that does) and a complaint about `reasoning_effort` (add `-e LLM_REASONING_EFFORT=` to the `docker run` command).
 - **`loop.py: the model sent two empty replies in a row`**: the model sent back neither text nor a tool call, twice. Run it again. If it keeps happening, try another model.
 - **`loop.py: tool ... could not be loaded`**: a file in `tools/` is executable but did not describe itself. The message says what is wrong with it. The loop will not start until it is fixed or removed.
-- **The loop never ends**: nothing in this stage limits how many steps the model takes. Press Ctrl-C. If the loop does not stop, from another terminal, find the container with `docker ps` and stop it with `docker kill <container id>`.
+- **The loop never ends**: nothing in this stage limits how many steps the model takes, or how long a command runs. Press Ctrl-C. If the loop does not stop, from another terminal, find the container with `docker ps` and stop it with `docker kill <container id>`.
 
 ### What has been tested
 

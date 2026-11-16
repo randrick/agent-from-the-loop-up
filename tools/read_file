@@ -5,14 +5,12 @@
 # SPDX-License-Identifier: MIT
 # Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
 #
-# Tool: read_file. Return the content of one file inside the working directory,
-# at most its first 64 KB.
+# Tool: read_file. Return the content of one file inside the working directory.
 #
 # The tool protocol (the same for every tool):
 #   read_file --schema    print this tool's description as JSON, then exit 0
 #   read_file < args      read {"path": "..."} on standard input, print the
-#                         file (at most 64 KB), exit 0; or print "error: ..."
-#                         and exit 1
+#                         file, exit 0; or print "error: ..." and exit 1
 #
 # Working only inside the working directory is part of what this tool is, the
 # way reading a file and never deleting one is. It is not a security boundary:
@@ -24,14 +22,12 @@
 # it fails.
 set -uo pipefail
 
-limit=65536    # 64 KB
-
 # Asked to describe itself: print the description and stop.
 if [[ ${1:-} == --schema ]]; then
     cat <<'EOF'
 {"type": "function", "function": {
   "name": "read_file",
-  "description": "Return the content of a file in the working directory. Returns at most the first 64 KB.",
+  "description": "Return the content of a file in the working directory.",
   "parameters": {"type": "object", "required": ["path"],
     "properties": {"path": {"type": "string", "description": "the file's path, relative to the working directory"}}}}}
 EOF
@@ -66,16 +62,8 @@ if [[ ! -f $target ]]; then
     exit 1
 fi
 
-# Print the first 64 KB, and say so when the file is longer, so the model
-# does not take part of a file for the whole of it.
-#   head -c N     print at most the first N bytes
-#   stat -c %s    print the file's size in bytes
-#   printf        print text with each %d replaced by a number
-if ! head -c "$limit" -- "$target"; then
+# Print the file. cat prints it whole, however long it is.
+if ! cat -- "$target"; then
     echo "error: could not read $path."
     exit 1
-fi
-size=$(stat -c %s -- "$target")
-if [[ $size -gt $limit ]]; then
-    printf '\n[read_file: cut off at %d bytes; the file has %d]\n' "$limit" "$size"
 fi

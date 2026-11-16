@@ -10,7 +10,6 @@ The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file` an
 |---|---|
 | `name=value` | Keep a value under a name. No spaces around the `=`. |
 | `"$name"` | The value kept under `name`. The quotes keep it in one piece if it holds spaces. |
-| `${NAME:-60}` | The value of `NAME`, or `60` if `NAME` is not set. |
 | `$1` | The first argument given to the script. `${1:-}` is the same, or nothing if there is none. |
 | `"$@"` | All the arguments, each kept in one piece. |
 | `$?` | The exit code of the last command. 0 means it worked. Anything else means it failed. |
@@ -27,6 +26,7 @@ The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file` an
 | `{ a; b; }` | Treat several commands as one. Often seen after `\|\|`. |
 | `( a; b )` | Run the commands apart from the rest of the script. A `cd` inside does not change directory outside. |
 | `exit 1` | Stop the script with that exit code. |
+| `exit` | Stop the script with the exit code of the last command it ran. |
 | `--` | Marks the end of a command's options, so a file name that starts with `-` is not taken for an option. |
 
 ## Input and output
@@ -64,8 +64,7 @@ fi
 | `[[ -d path ]]` | It is a directory. |
 | `[[ -x path ]]` | It exists and can be run. |
 | `[[ ! ... ]]` | The test inside is false. |
-| `[[ $n -eq 0 ]]` | The two numbers are equal. `-gt` means greater than. |
-| `(( a >= b ))` | A comparison of numbers. |
+| `[[ $n -eq 0 ]]` | The two numbers are equal. |
 | `if ! command; then` | The command failed. |
 
 ## Functions and housekeeping
@@ -86,10 +85,7 @@ These are separate programs that the scripts start.
 | Program | What it does here |
 |---|---|
 | `jq` | Reads and builds JSON. `jq -r '.path // empty'` prints the value of `path` as plain text, or nothing if there is none. |
-| `timeout` | Runs a command and stops it after a time limit. |
 | `realpath` | Turns a path into a full one, with every `..` and link followed. |
-| `head -c N` | Prints the first N bytes of a file. |
-| `stat -c %s` | Prints a file's size in bytes. |
 | `wc -c` | Counts bytes. |
 | `mktemp` | Creates an empty file, or with `-d` a directory, under a name nothing else is using. |
 | `mv`, `rm`, `mkdir -p`, `chmod`, `dirname` | Move, remove, create a directory, set permissions, and give the directory part of a path. |

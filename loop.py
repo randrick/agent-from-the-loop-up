@@ -285,9 +285,8 @@ def run_tool(path, args):
 
     The tool's standard error is not captured. It goes to the terminal, for
     the person running the loop, and the model never sees it. The tool runs
-    in the loop's working directory. The loop sets no time limit on a run: a
-    tool sets its own (run_command uses the timeout program). A tool killed by a
-    signal shows a negative exit code, the signal's number.
+    in the loop's working directory. Nothing limits how long it runs. A tool
+    killed by a signal shows a negative exit code, the signal's number.
 
     If the tool cannot be started at all, the content is an error with no
     exit line.
