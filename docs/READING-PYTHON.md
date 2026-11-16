@@ -10,7 +10,7 @@ The Python files are `loop.py`, `tools/edit_file`, `tests/test_loop.py` and `tes
 |---|---|
 | `name = value` | Keep a value under a name. |
 | `"text"` or `'text'` | A piece of text, called a string. |
-| `f"exit {code}"` | Text with the value of `code` put in. |
+| `f"exit {code}"` | Text with the value of `code` put in. `{name!r}` puts it in with quotes, as Python would write it. |
 | `{"key": value}` | A dictionary: values looked up by key. A JSON object becomes a dictionary. |
 | `[a, b, c]` | A list. A JSON array becomes a list. |
 | `(a, b)` | A fixed group of values, called a tuple. |
@@ -29,6 +29,8 @@ The Python files are `loop.py`, `tools/edit_file`, `tests/test_loop.py` and `tes
 | `d.items()` | The dictionary's keys and values, in pairs. |
 | `isinstance(v, str)` | True if `v` is text. `dict`, `list`, `int` and `bool` are tested the same way. |
 | `{**d, "key": value}` | A copy of dictionary `d` with one value replaced or added. |
+| `set(d)` | A dictionary's keys, as a set, which can be compared with another set such as `{"rules"}`. |
+| `text.strip().lower()` | The text with spaces removed from both ends, in small letters. `startswith` and `isdigit` test text the same way. |
 
 ## Doing things
 
@@ -43,6 +45,9 @@ The Python files are `loop.py`, `tools/edit_file`, `tests/test_loop.py` and `tes
 | `while True:` | Do the indented block again and again, until a `return` or `break`. |
 | `continue` | Go straight to the next turn of the loop. |
 | `[f(x) for x in items]` | A new list holding `f(x)` for each item. |
+| `any(test(x) for x in items)` | True if the test is true for at least one item. |
+| `for n, x in enumerate(items, 1):` | Go through the items, with `n` counting them from 1. |
+| `lambda: f(x)` | A small function with no name, written where it is used. |
 
 ## When things go wrong
 
@@ -84,6 +89,9 @@ These come with Python. Nothing is installed.
 | `urllib` | Sends a request to a web address and reads the response. |
 | `os`, `sys` | The environment, files and paths, the program's arguments and its three streams. |
 | `pathlib` | File paths as objects, such as `Path(__file__).parent`. |
+| `fnmatch` | Matches a name against a pattern such as `src/*`. |
+| `os.open`, `os.write`, `os.close` | Open a file and get its file descriptor, a number the operating system uses for an open file; write bytes to it; close it. The loop uses them for the terminal. |
+| `fcntl`, `termios` | Control a terminal. The tests use them to give the loop a pseudo-terminal of its own. |
 | `tempfile` | Creates temporary files and directories. |
 | `unittest` | Runs the tests. |
 | `http.server`, `threading` | A small web server and a way to run it in the background, used by the fake LLM. |

@@ -2,7 +2,7 @@
 
 A short guide to the bash used in this repo, for readers who are new to it. It covers what the code here uses and nothing more.
 
-The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file` and `tests/live.sh`.
+The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file`, `tools/ask_human` and `tests/live.sh`.
 
 ## Values
 
@@ -13,6 +13,7 @@ The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file` an
 | `$1` | The first argument given to the script. `${1:-}` is the same, or nothing if there is none. |
 | `"$@"` | All the arguments, each kept in one piece. |
 | `$?` | The exit code of the last command. 0 means it worked. Anything else means it failed. |
+| `${text//[[:space:]]/}` | The value of `text` with every space and tab removed. `//` replaces every match of the pattern with what follows the last `/`, here nothing. |
 | `$(( 2 + 3 ))` | Arithmetic. The result takes the place of the expression. |
 
 ## Running programs
@@ -28,6 +29,7 @@ The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file` an
 | `exit 1` | Stop the script with that exit code. |
 | `exit` | Stop the script with the exit code of the last command it ran. |
 | `--` | Marks the end of a command's options, so a file name that starts with `-` is not taken for an option. |
+| `IFS= read -r line` | Read one line of input into `line`, exactly as typed. `-r` keeps backslashes, and `IFS=` keeps spaces at its start and end. `read` fails at the end of the input. |
 
 ## Input and output
 
@@ -42,7 +44,8 @@ Every program has three streams: standard input, standard output and standard er
 | `echo text >&2` | Print on standard error, so the text stays apart from the ordinary output. |
 | `</dev/null` | Give the command no input at all. `>/dev/null` throws its output away. |
 | `command <<<"$text"` | Give the command that text as its input. |
-| `cat <<'EOF'` ... `EOF` | Print the lines between the two markers exactly as they are. |
+| `cat <<'EOF'` ... `EOF` | Print the lines between the two markers exactly as they are. Any word can be the marker. |
+| `/dev/tty` | The terminal the program was started from, whatever its input and output are. It cannot be opened when there is no terminal. |
 
 ## Tests
 
@@ -90,6 +93,6 @@ These are separate programs that the scripts start.
 | `mktemp` | Creates an empty file, or with `-d` a directory, under a name nothing else is using. |
 | `mv`, `rm`, `mkdir -p`, `chmod`, `dirname` | Move, remove, create a directory, set permissions, and give the directory part of a path. |
 | `cat` | Prints a file, or copies its input to its output. |
-| `printf` | Prints text built from a pattern. `%d` is replaced by a number. |
+| `printf` | Prints text built from a pattern. `%s` is replaced by text and `%o` by a number in octal. `\n` starts a new line. |
 | `sed`, `grep` | `sed` edits each line of text as it passes through. `grep` looks for lines that match. |
 | `test` | The same tests as `[[ ... ]]`, as a program. |

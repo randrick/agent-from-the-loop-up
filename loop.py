@@ -4,19 +4,23 @@
 # Copyright (c) 2026 Ray Andrick
 # SPDX-License-Identifier: MIT
 # Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
-"""Stage 1: the agent loop with tools.
+"""Stage 2: the agent loop with tools and policy.
 
 Show the model the conversation and the tools it may use. If it asks for
-tools, check each call, run the ones that pass and show it the results. Repeat
-until it answers in plain text.
+tools, check each call, look it up in the policy, run the ones the policy
+allows and show it the results. Repeat until it answers in plain text.
 
 A tool is a separate program in the tools directory. The loop learns what
 each tool does by asking the tool itself (`tool --schema`), so adding a tool
 means adding a file. This file is not edited.
 
-WARNING: this runs every well-formed tool call the model asks for. There is no
-approval, sandbox, record or limit. Run it only inside a throwaway container
-(see the README).
+The policy is a file too, policy.json beside this one. For each call it gives
+one of three answers: run it, ask the person at the terminal first, or refuse
+it. The model never sees the policy. Changing a rule means editing the file.
+
+WARNING: a call the policy lets run runs as root in the container, with no
+sandbox, time limit or record. Run it only inside a throwaway container (see
+the README).
 
 Usage:   loop.py "your request"
 Needs:   Python 3 (standard library only), the tools' own needs (bash, jq),
@@ -29,19 +33,26 @@ Config:  LLM_BASE_URL  API base URL (default http://localhost:11434/v1, Ollama)
                        (default none, which turns thinking off; set it to an
                        empty string to leave the choice to the service)
          TOOLS_DIR     where the tools are (default: tools/ beside this file)
+         POLICY_FILE   the policy (default: policy.json beside this file)
+         MAX_STEPS     how many calls to the model one run may make
+                       (default 50)
 Exit:    0 the model gave a final answer
          1 the request to the LLM failed, or the model sent two empty
            replies in a row
-         2 no request was given, or more than one argument
-         3 the tools directory is missing or empty, or a tool could not
-           be loaded
+         2 no request was given, more than one argument, or MAX_STEPS is
+           not a whole number greater than 0
+         3 the tools directory is missing or empty, a tool could not be
+           loaded, or the policy file could not be read or has a broken rule
+         4 the step limit was reached
          130 stopped with Ctrl-C
 """
+import fnmatch
 import http.client
 import json
 import os
 import subprocess
 import sys
+import termios
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -50,7 +61,8 @@ from pathlib import Path
 #
 # The loop itself is main(), at the bottom. Start there. Everything above it
 # is a helper that main() calls, in the order main() needs them: load the
-# tools, check a call, run a tool, ask the model, read a reply.
+# tools, load the policy, check a call, look it up in the policy, ask the
+# person, run a tool, ask the model, read a reply.
 #
 # New to Python? docs/READING-PYTHON.md explains the syntax this file uses.
 
@@ -65,6 +77,9 @@ REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "none")
 # default is the tools directory next to the real file. "a or b" gives b when
 # a is empty or not set.
 TOOLS_DIR = Path(os.environ.get("TOOLS_DIR") or Path(__file__).resolve().parent / "tools")
+POLICY_FILE = Path(os.environ.get("POLICY_FILE") or Path(__file__).resolve().parent / "policy.json")
+# Read as text here. main() checks that it is a whole number greater than 0.
+MAX_STEPS = os.environ.get("MAX_STEPS", "50")
 
 
 def die(code, message):
@@ -235,12 +250,13 @@ def json_type(value):
     return type(value).__name__
 
 
-def check_call(call, tools):
+def check_call(call, tools, offered):
     """Check one tool call before anything runs.
 
-    Returns (name, arguments, error). error is "" if the call may run;
+    Returns (name, arguments, error). error is "" if the call is well formed;
     otherwise it is the message that goes back to the model in place of a
-    result, saying what is wrong and what to do.
+    result, saying what is wrong and what to do. Whether a well-formed call
+    may run is the policy's decision, made after this check.
     """
     # Take the call apart. A part that is missing or malformed becomes an
     # empty value, which fails a check below and is reported to the model.
@@ -252,7 +268,7 @@ def check_call(call, tools):
     raw = fn.get("arguments")
     if name not in tools:
         return name, raw, (f"error: there is no tool named {name!r}. The tools are: "
-                           f"{', '.join(sorted(tools))}. Call one of those.")
+                           f"{', '.join(sorted(offered))}. Call one of those.")
     # The API sends the arguments as a JSON string. Some services send an
     # object, which is also accepted. A call with no arguments at all is
     # treated as an empty object.
@@ -274,6 +290,156 @@ def check_call(call, tools):
         return name, args, (f"error: invalid arguments for {name}: {problem}. Send the call "
                             f"again with arguments that match the tool's parameters.")
     return name, args, ""
+
+
+# ---------------------------------------------------------------- the policy
+
+# What a policy looks like
+#
+# The policy is a JSON file with one list of rules. The first rule that
+# matches a call decides what happens to it. A call no rule matches is
+# refused.
+#
+#   {"rules": [
+#     {"tool": "read_file",   "action": "run"},
+#     {"tool": "write_file",  "path": "src/*", "action": "ask"},
+#     {"tool": "write_file",  "action": "run"},
+#     {"tool": "run_command", "action": "ask", "note": "a person reads it"}]}
+#
+# "action" is run, ask or refuse. "path", if present, must match the file the
+# call would touch. "note" is for the person reading the file; the loop
+# ignores it.
+
+ACTIONS = ("run", "ask", "refuse")
+RULE_FIELDS = ("tool", "action", "path", "note")
+
+
+def load_policy(path, tools):
+    """Read the policy file and check every rule.
+
+    Returns the list of rules. Stops the loop (exit 3) if the file cannot be
+    read or a rule is broken: a policy that half works could let through a
+    call it was written to stop.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            policy = json.load(f)
+    except (OSError, ValueError) as e:
+        die(3, f"policy {path} could not be read: {e}")
+    if not isinstance(policy, dict) or set(policy) != {"rules"} or not isinstance(policy["rules"], list):
+        die(3, f'policy {path}: the file must be {{"rules": [...]}}')
+    for n, rule in enumerate(policy["rules"], 1):
+        problem = rule_problem(rule, tools)
+        if problem:
+            die(3, f"policy {path}: rule {n}: {problem}")
+    return policy["rules"]
+
+
+def rule_problem(rule, tools):
+    """What is wrong with one rule, or "" if nothing is."""
+    if not isinstance(rule, dict):
+        return "a rule must be an object"
+    extra = [k for k in rule if k not in RULE_FIELDS]
+    if extra:
+        return f"{extra[0]!r} is not a field of a rule. The fields are: {', '.join(RULE_FIELDS)}"
+    if rule.get("tool") not in tools:
+        return f"there is no tool named {rule.get('tool')!r}"
+    if rule.get("action") not in ACTIONS:
+        return f"the action must be one of {', '.join(ACTIONS)}, not {rule.get('action')!r}"
+    if "path" in rule:
+        if not isinstance(rule["path"], str):
+            return "the path must be text"
+        # The tool's description says which arguments it takes.
+        params = tools[rule["tool"]][1]["function"]["parameters"].get("properties", {})
+        if "path" not in params:
+            return f"{rule['tool']} has no path argument, so a rule for it cannot name a path"
+    if "note" in rule and not isinstance(rule["note"], str):
+        return "the note must be text"
+    return ""
+
+
+def offered_tools(tools, rules):
+    """The names of the tools the model is offered: every tool for which at
+    least one rule says run or ask. A tool the policy can only refuse is left
+    out, so the model never learns it exists."""
+    return [name for name in tools
+            if any(rule["tool"] == name and rule["action"] != "refuse" for rule in rules)]
+
+
+def path_in_work(path):
+    """The file a path argument would touch, as a path relative to the working
+    directory, or None if it is not inside it.
+
+    It is resolved the way the file tools resolve it: "." and ".." are
+    removed and symbolic links are followed. A rule is about the file, not
+    the text, so "./src/a.py" and "src/a.py" give the same answer.
+    """
+    if not isinstance(path, str):
+        return None
+    # The bash tools lose two things from a path before they use it: a NUL
+    # character is dropped, and new lines at the end are removed (see bugs 1
+    # and 2 in docs/KNOWN-BUGS.md). Remove them here too, so the rule sees the
+    # file the tool will touch. Otherwise "src/a.py" with a NUL in it would
+    # slip past a rule for src/*.
+    path = path.replace("\0", "").rstrip("\n")
+    root = os.path.realpath(os.getcwd())
+    # os.path.join keeps an absolute path as it is.
+    full = os.path.realpath(os.path.join(root, path))
+    # commonpath gives the longest directory the two share. If that is the
+    # working directory, the file is inside it.
+    if full == root or os.path.commonpath([root, full]) != root:
+        return None
+    return os.path.relpath(full, root)
+
+
+def decide(name, args, rules):
+    """Look a call up in the policy. Returns (action, rule number), where the
+    rule number counts from 1, or ("refuse", None) if no rule matches."""
+    for n, rule in enumerate(rules, 1):
+        if rule["tool"] != name:
+            continue
+        if "path" in rule:
+            # fnmatchcase matches a pattern such as "src/*", where * matches
+            # any run of characters, "/" included.
+            where = path_in_work(args.get("path"))
+            if where is None or not fnmatch.fnmatchcase(where, rule["path"]):
+                continue
+        return rule["action"], n
+    return "refuse", None
+
+
+# ---------------------------------------------------------------- asking the person
+
+def open_terminal():
+    """Open the terminal the loop was started from, for reading and writing,
+    and return its file descriptor (a number the operating system uses for
+    an open file), or None if there is no terminal. /dev/tty names that
+    terminal, whatever standard input is."""
+    try:
+        return os.open("/dev/tty", os.O_RDWR)
+    except OSError:
+        return None
+
+
+def ask_person(tty, shown_call):
+    """Ask on the terminal whether a call may run. True means yes. Anything
+    but y or yes is no, including an empty line and the end of input. There
+    is no time limit: approval is a real stop."""
+    # Throw away anything typed before the question appears, such as a "y"
+    # pressed while the model was working. Only an answer typed after the
+    # person has seen the call counts.
+    termios.tcflush(tty, termios.TCIFLUSH)
+    # The call is on standard error, above. If standard error is not the
+    # terminal, for example because it goes to a file, show the call on the
+    # terminal too, so the person knows what they are allowing.
+    if not os.isatty(sys.stderr.fileno()):
+        os.write(tty, (shown_call + "\n").encode("utf-8", "replace"))
+    os.write(tty, b"Allow this call? [y/N] ")
+    # Read one line. closefd=False leaves the terminal open when the reader
+    # is closed, because the caller closes it.
+    with open(tty, encoding="utf-8", errors="replace", closefd=False) as reader:
+        answer = reader.readline()
+    return answer.strip().lower() in ("y", "yes")
 
 
 # ---------------------------------------------------------------- running a tool
@@ -318,7 +484,11 @@ def ask_model(messages, tool_list):
     Stops the loop (exit 1) if the request fails."""
     # The request body, as a dictionary. json.dumps turns it into JSON text
     # when the request is built.
-    body = {"model": MODEL, "messages": messages, "tools": tool_list}
+    body = {"model": MODEL, "messages": messages}
+    # Some services reject an empty tool list, so leave it out when the policy
+    # offers no tool.
+    if tool_list:
+        body["tools"] = tool_list
     if REASONING_EFFORT:
         body["reasoning_effort"] = REASONING_EFFORT
     headers = {"Content-Type": "application/json"}
@@ -392,17 +562,29 @@ def main():
     if len(sys.argv) != 2:
         print('usage: loop.py "your request"', file=sys.stderr)
         sys.exit(2)
+    # isascii() and isdigit() together are True only for text made of the
+    # digits 0 to 9.
+    if not (MAX_STEPS.isascii() and MAX_STEPS.isdigit()) or int(MAX_STEPS) < 1:
+        die(2, f"MAX_STEPS must be a whole number greater than 0, not {MAX_STEPS!r}")
+    max_steps = int(MAX_STEPS)
 
     tools = load_tools(TOOLS_DIR)
-    # The descriptions alone, as the list the API wants. tools.values() gives
-    # (path, description) pairs. "_" is the path, which is not needed here.
-    tool_list = [description for _, description in tools.values()]
+    rules = load_policy(POLICY_FILE, tools)
+    offered = offered_tools(tools, rules)
+    # The descriptions of the offered tools, as the list the API wants.
+    # tools[name] is (path, description); [1] picks the description.
+    tool_list = [tools[name][1] for name in offered]
     # The conversation starts with one message: your request.
     messages = [{"role": "user", "content": sys.argv[1]}]
     empty_replies = 0
+    steps = 0
 
     while True:
-        # STEP 1: SEND the conversation and the tool list.
+        # STEP 1: SEND the conversation and the tool list, unless the step
+        # limit has been reached.
+        if steps == max_steps:
+            die(4, f"stopped: the step limit of {max_steps} calls to the model was reached")
+        steps += 1
         reply = ask_model(messages, tool_list)
         calls = tidy_calls(reply.get("tool_calls"))
         text = reply_text(reply.get("content"))
@@ -431,24 +613,59 @@ def main():
         messages.append({**reply, "tool_calls": calls})
 
         # STEP 3: RUN each call, in order, one at a time. A later call may
-        # depend on an earlier one. A call that fails a check is not run, and
+        # depend on an earlier one. A call that is refused is not run, and
         # does not stop the calls after it.
         for call in calls:
-            name, args, error = check_call(call, tools)
-            # Show the call on standard error, so you can watch: "+" for a
-            # call about to run, "!" for one refused by the check. The
-            # arguments are shown as JSON, or as they arrived if they could
-            # not be read.
-            shown = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
-            if error:
-                print(f"! {name} {shown}  (refused)", file=sys.stderr, flush=True)
-                content = error
-            else:
-                print(f"+ {name} {shown}", file=sys.stderr, flush=True)
-                content = run_tool(tools[name][0], args)
-
+            content = handle_call(call, tools, offered, rules)
             # STEP 4: APPEND one result for every call, tagged with its id.
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
+
+
+def handle_call(call, tools, offered, rules):
+    """Check one call, look it up in the policy, ask the person if the policy
+    says so, and run it if it is allowed. Returns the content of the call's
+    result.
+
+    Each call is shown on standard error, so you can watch:
+      +  the call runs
+      !  the call is malformed and does not run
+      ?  the call waits for the person's answer
+      x  the call is well formed and not allowed, so it does not run
+    The arguments are shown as JSON, or as they arrived if they could not be
+    read.
+    """
+    name, args, error = check_call(call, tools, offered)
+    shown = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+    if error:
+        print(f"! {name} {shown}  (refused)", file=sys.stderr, flush=True)
+        return error
+
+    action, rule = decide(name, args, rules)
+    if action == "refuse":
+        why = f"rule {rule}" if rule else "no rule allows it"
+        print(f"x {name} {shown}  (refused by policy: {why})", file=sys.stderr, flush=True)
+        if rule:
+            return f"error: refused by policy, rule {rule}. The call did not run."
+        return "error: refused by policy: no rule allows this call. The call did not run."
+
+    if action == "ask":
+        tty = open_terminal()
+        if tty is None:
+            print(f"x {name} {shown}  (refused: no one to ask)", file=sys.stderr, flush=True)
+            return ("error: refused: this call needs a person's approval, and no person is "
+                    "available to give it. The call did not run.")
+        print(f"? {name} {shown}", file=sys.stderr, flush=True)
+        # Close the terminal again afterwards, whatever happens ("finally").
+        try:
+            allowed = ask_person(tty, f"? {name} {shown}")
+        finally:
+            os.close(tty)
+        if not allowed:
+            print(f"x {name} {shown}  (refused: you said no)", file=sys.stderr, flush=True)
+            return "error: refused: the person at the terminal said no. The call did not run."
+
+    print(f"+ {name} {shown}", file=sys.stderr, flush=True)
+    return run_tool(tools[name][0], args)
 
 
 # Run main() when this file is run as a program.

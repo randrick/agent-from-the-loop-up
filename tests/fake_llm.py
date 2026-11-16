@@ -175,6 +175,43 @@ SCENARIOS = {
         asks_for(call("call_1", "shout", {"text": "hello"})),
         answers("Done."),
     ],
+    # Four writes, three of them under src, each spelled a different way.
+    # A path rule must match all three, and only those.
+    "path_rule": [
+        asks_for(call("call_1", "write_file", {"path": "src/a.py", "content": "a"}),
+                 call("call_2", "write_file", {"path": "./src/b.py", "content": "b"}),
+                 call("call_3", "write_file", {"path": "docs/../src/c.py", "content": "c"}),
+                 call("call_4", "write_file", {"path": "notes.txt", "content": "n"})),
+        answers("Done."),
+    ],
+    # Writes under src whose paths the bash tools change before use: a NUL
+    # character, which they drop, and a new line at the end, which they
+    # remove.
+    "src_write_odd_paths": [
+        asks_for(call("call_1", "write_file", {"path": "src/a\u0000.py", "content": "a"}),
+                 call("call_2", "write_file", {"path": "src/b.py\n", "content": "b"})),
+        answers("Done."),
+    ],
+    # A write outside the working directory.
+    "path_outside": [
+        asks_for(call("call_1", "write_file", {"path": "../outside.txt", "content": "x"})),
+        answers("Done."),
+    ],
+    # A write through lib/a.py.
+    "lib_write": [
+        asks_for(call("call_1", "write_file", {"path": "lib/a.py", "content": "a"})),
+        answers("Done."),
+    ],
+    # One write under src.
+    "src_write": [
+        asks_for(call("call_1", "write_file", {"path": "src/a.py", "content": "a"})),
+        answers("Done."),
+    ],
+    # The model asks the person a question.
+    "ask_human": [
+        asks_for(call("call_1", "ask_human", {"question": "Which colour?"})),
+        answers("Done."),
+    ],
     # A final answer straight away.
     "answer": [
         answers("Hello."),

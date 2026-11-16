@@ -14,12 +14,15 @@ behaves. For that, see live.sh.
 Usage: tests/test_loop.py      (Python's built-in test runner, unittest)
 Exit:  0 if every test passed, 1 otherwise
 """
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 import unittest
 from pathlib import Path
 
@@ -40,7 +43,10 @@ from pathlib import Path
 #
 #   r.rc         the loop's exit code
 #   r.out        its standard output, which is the final answer
-#   r.err        its standard error: the "+" and "!" lines and any error
+#   r.err        its standard error: the "+", "!", "?" and "x" lines and any
+#                error
+#   r.tty        what the loop wrote on its terminal, for a test that gives
+#                it one
 #   r.requests   every request the fake received, so a test can check what
 #                the loop sent to the model
 #   r.work       the working directory the tools ran in
@@ -59,6 +65,8 @@ LOOP = HERE.parent / "loop.py"
 if not LOOP.exists():
     LOOP = Path(shutil.which("loop.py") or "loop.py")
 TOOLS = LOOP.resolve().parent / "tools"
+POLICY = LOOP.resolve().parent / "policy.json"
+EXAMPLE_POLICY = LOOP.resolve().parent / "policy-example.json"
 
 
 class Run:
@@ -67,31 +75,121 @@ class Run:
     requests (what the fake received) and work (the working directory)."""
 
 
-def run_loop(work, scenario=None, request="Do it", env=None, args=None):
+def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None, typed_early=""):
     """Run loop.py in the directory work against the fake playing scenario.
-    The timeout turns a loop that hangs into a failed test."""
+    The timeout turns a loop that hangs into a failed test.
+
+    Unless env sets POLICY_FILE, the loop gets a policy that lets every tool
+    run, so the tests of stage 1's mechanics are not about policy.
+
+    The loop has no terminal, so a call the policy sends to a person is
+    refused. With tty set to a list of answers, the loop gets a terminal of
+    its own (a pseudo-terminal, which a program cannot tell from a real one).
+    Each time a question appears on it, the next answer is typed, followed by
+    Enter. typed_early is typed before the loop starts, as if someone pressed
+    keys while the model was working.
+    """
+    env = dict(env or {})
+    scratch = Path(tempfile.mkdtemp())
+    if "POLICY_FILE" not in env:
+        tools_dir = Path(env.get("TOOLS_DIR") or TOOLS)
+        names = [t.name for t in tools_dir.iterdir()] if tools_dir.is_dir() else []
+        rules = [{"tool": n, "action": "run"} for n in sorted(names) if not n.startswith(".")]
+        (scratch / "policy.json").write_text(json.dumps({"rules": rules}))
+        env["POLICY_FILE"] = str(scratch / "policy.json")
     # With a scenario, start the fake and point the loop at it. Without one,
     # point the loop at an address where nothing is listening.
     server, url, requests = fake_llm.start(scenario) if scenario else (None, "http://127.0.0.1:1/v1", [])
-    # The loop's environment: this process's, minus any LLM settings it
-    # holds, plus the ones for this test.
+    # The loop's environment: this process's, minus any settings it holds,
+    # plus the ones for this test.
     full_env = {k: v for k, v in os.environ.items()
-                if k not in ("LLM_API_KEY", "LLM_REASONING_EFFORT", "TOOLS_DIR")}
-    full_env.update({"LLM_BASE_URL": url, "LLM_MODEL": "fake", **(env or {})})
+                if k not in ("LLM_API_KEY", "LLM_REASONING_EFFORT", "TOOLS_DIR", "POLICY_FILE", "MAX_STEPS")}
+    full_env.update({"LLM_BASE_URL": url, "LLM_MODEL": "fake", **env})
+    # The loop starts in a session of its own (start_new_session), which has
+    # no terminal. For a test that wants one, a pseudo-terminal is made and
+    # attached to that session before the loop starts (TIOCSCTTY).
+    master = slave = None
+    setup = None
+    if tty is not None:
+        master, slave = os.openpty()
+        setup = lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        os.write(master, typed_early.encode())
     # Run the loop as a separate program, the way a reader would, and collect
     # its output, error output and exit code. Stop the fake afterwards,
     # whatever happened ("finally").
+    shown = []
     try:
-        proc = subprocess.run([sys.executable, str(LOOP)] + ([request] if args is None else args),
-                              cwd=work, env=full_env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=30)
+        proc = subprocess.Popen([sys.executable, str(LOOP)] + ([request] if args is None else args),
+                                cwd=work, env=full_env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True, preexec_fn=setup,
+                                pass_fds=(slave,) if slave is not None else ())
+        if master is not None:
+            os.close(slave)
+            # A thread watches the terminal and types the answers.
+            watcher = threading.Thread(target=answer_questions, args=(master, list(tty), shown))
+            watcher.start()
+        try:
+            out, err = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise
+        if master is not None:
+            watcher.join(timeout=5)
     finally:
         if server:
             server.shutdown()
             server.server_close()
+        shutil.rmtree(scratch, ignore_errors=True)
     r = Run()
-    r.rc, r.out, r.err, r.requests, r.work = proc.returncode, proc.stdout, proc.stderr, requests, Path(work)
+    r.rc, r.out, r.err, r.requests, r.work = proc.returncode, out, err, requests, Path(work)
+    r.tty = "".join(shown)
     return r
+
+
+# The questions that wait for a person's answer on the terminal.
+QUESTIONS = ("Allow this call? [y/N] ", "Your answer: ")
+
+
+def answer_questions(master, answers, shown):
+    """Read what appears on the terminal. Each time a question appears, type
+    the next answer and Enter. Everything read is added to shown. Ends when
+    nothing has the terminal open any more."""
+    seen = ""
+    asked = 0
+    try:
+        while True:
+            chunk = os.read(master, 4096)
+            if not chunk:
+                break
+            seen += chunk.decode("utf-8", "replace")
+            # sum(...) counts the questions shown so far.
+            while sum(seen.count(q) for q in QUESTIONS) > asked:
+                os.write(master, ((answers.pop(0) if answers else "") + "\n").encode())
+                asked += 1
+    except OSError:
+        # When nothing has the terminal open any more, the read fails
+        # (EIO on Linux). That is the end.
+        pass
+    shown.append(seen)
+    os.close(master)
+
+
+def read_all(fd):
+    """Read what is waiting on the terminal's other end, then close it."""
+    chunks = []
+    try:
+        while True:
+            # When nothing has the terminal open any more, the read fails
+            # (EIO on Linux). That is the end.
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        pass
+    os.close(fd)
+    return b"".join(chunks).decode("utf-8", "replace")
 
 
 def run_tool(work, name, args):
@@ -155,7 +253,7 @@ class TestNormalRun(LoopTest):
     def test_tool_list_sent(self):
         tools = self.r.requests[0]["body"]["tools"]
         self.assertEqual(sorted(t["function"]["name"] for t in tools),
-                         ["edit_file", "read_file", "run_command", "write_file"])
+                         ["ask_human", "edit_file", "read_file", "run_command", "write_file"])
         self.assertTrue(all(t["type"] == "function" for t in tools))
 
 
@@ -457,10 +555,10 @@ class TestService(LoopTest):
 
 
 class TestTools(LoopTest):
-    """11. The four tools' contracts, run directly as the loop runs them."""
+    """11. The five tools' contracts, run directly as the loop runs them."""
 
     def test_schemas(self):
-        for name in ("run_command", "read_file", "write_file", "edit_file"):
+        for name in ("run_command", "read_file", "write_file", "edit_file", "ask_human"):
             out = subprocess.run([str(TOOLS / name), "--schema"], capture_output=True, text=True).stdout
             self.assertEqual(json.loads(out)["function"]["name"], name)
 
@@ -587,6 +685,313 @@ class TestTools(LoopTest):
         rc, out = run_tool(self.work, "edit_file", {"path": "w.txt", "old_text": "one\ntwo", "new_text": "1\n2"})
         self.assertEqual(rc, 0, out)
         self.assertEqual(f.read_bytes(), b"1\r\n2\r\n")
+
+
+def write_policy(directory, rules):
+    """Write a policy file with these rules and return its path."""
+    path = Path(directory) / "policy.json"
+    path.write_text(json.dumps({"rules": rules}))
+    return str(path)
+
+
+class PolicyTest(LoopTest):
+    """A LoopTest with a second scratch directory for policy files."""
+
+    def setUp(self):
+        super().setUp()
+        self.scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+
+    def policy(self, *rules):
+        return {"POLICY_FILE": write_policy(self.scratch, list(rules))}
+
+
+class TestShippedPolicy(PolicyTest):
+    """12. The default policy: the file tools and ask_human run, run_command
+    asks, and with no terminal there is no one to ask."""
+
+    def test_all_five_tools_offered(self):
+        r = self.run_loop("answer", env={"POLICY_FILE": str(POLICY)})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(sorted(t["function"]["name"] for t in r.requests[0]["body"]["tools"]),
+                         ["ask_human", "edit_file", "read_file", "run_command", "write_file"])
+
+    def test_run_command_with_no_terminal_is_refused(self):
+        r = self.run_loop("normal", env={"POLICY_FILE": str(POLICY)})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertIn('+ write_file {"path": "fib.py"', r.err)
+        self.assertIn('x run_command {"command": "python3 fib.py"}  (refused: no one to ask)', r.err)
+        self.assertEqual(tool_results(r, 2)[0]["content"],
+                         "error: refused: this call needs a person's approval, and no person is "
+                         "available to give it. The call did not run.")
+
+    def test_yes_runs_the_call(self):
+        r = self.run_loop("normal", env={"POLICY_FILE": str(POLICY)}, tty=["y"])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertIn('? run_command {"command": "python3 fib.py"}', r.err)
+        self.assertIn('+ run_command {"command": "python3 fib.py"}', r.err)
+        self.assertIn("Allow this call? [y/N]", r.tty)
+        self.assertEqual(tool_results(r, 2)[0]["content"], "exit 0\n0 1 1 2 3 5 8 13 21 34")
+
+    def test_no_refuses_the_call(self):
+        for answer in ("n", "", "maybe"):
+            r = self.run_loop("normal", env={"POLICY_FILE": str(POLICY)}, tty=[answer])
+            self.assertEqual(r.rc, 0, r.err)
+            self.assertIn('x run_command {"command": "python3 fib.py"}  (refused: you said no)', r.err)
+            self.assertNotIn("+ run_command", r.err)
+            self.assertEqual(tool_results(r, 2)[0]["content"],
+                             "error: refused: the person at the terminal said no. The call did not run.")
+
+    def test_yes_in_capitals(self):
+        r = self.run_loop("normal", env={"POLICY_FILE": str(POLICY)}, tty=["YES"])
+        self.assertIn("+ run_command", r.err)
+
+    def test_keys_typed_early_do_not_count(self):
+        # A "y" typed while the model was working is thrown away. The answer
+        # typed after the question, "n", is the one that counts.
+        r = self.run_loop("normal", env={"POLICY_FILE": str(POLICY)}, tty=["n"], typed_early="y\n")
+        self.assertIn("(refused: you said no)", r.err)
+        self.assertNotIn("+ run_command", r.err)
+
+    def test_call_shown_on_the_terminal(self):
+        # Standard error goes to a pipe in these tests, not to the terminal,
+        # so the call is shown on the terminal above the question.
+        r = self.run_loop("normal", env={"POLICY_FILE": str(POLICY)}, tty=["n"])
+        self.assertIn('? run_command {"command": "python3 fib.py"}', r.tty)
+
+
+class TestRules(PolicyTest):
+    """13. Rules: the first match decides, no match refuses, and a tool the
+    policy can only refuse is not offered."""
+
+    def test_refused_by_a_rule(self):
+        r = self.run_loop("normal", env=self.policy({"tool": "write_file", "action": "run"},
+                                                    {"tool": "run_command", "action": "refuse"}))
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertIn('x run_command {"command": "python3 fib.py"}  (refused by policy: rule 2)', r.err)
+        self.assertEqual(tool_results(r, 2)[0]["content"],
+                         "error: refused by policy, rule 2. The call did not run.")
+
+    def test_no_rule_refuses(self):
+        r = self.run_loop("normal", env=self.policy({"tool": "write_file", "action": "run"}))
+        self.assertIn('x run_command {"command": "python3 fib.py"}  (refused by policy: no rule allows it)', r.err)
+        self.assertEqual(tool_results(r, 2)[0]["content"],
+                         "error: refused by policy: no rule allows this call. The call did not run.")
+
+    def test_only_allowed_tools_are_offered(self):
+        r = self.run_loop("answer", env=self.policy({"tool": "write_file", "action": "run"},
+                                                    {"tool": "read_file", "action": "ask"},
+                                                    {"tool": "run_command", "action": "refuse"}))
+        self.assertEqual(sorted(t["function"]["name"] for t in r.requests[0]["body"]["tools"]),
+                         ["read_file", "write_file"])
+
+    def test_unknown_tool_error_lists_only_offered_tools(self):
+        r = self.run_loop("unknown_tool", env=self.policy({"tool": "write_file", "action": "run"}))
+        self.assertIn("The tools are: write_file. Call one of those.", tool_results(r, 1)[0]["content"])
+
+    def test_no_tool_offered(self):
+        # Some services reject an empty tool list, so none is sent.
+        r = self.run_loop("answer", env=self.policy({"tool": "run_command", "action": "refuse"}))
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertNotIn("tools", r.requests[0]["body"])
+
+    def test_refused_tool_called_anyway(self):
+        # run_command has only a refuse rule, so it is not offered. A call to
+        # it is refused by that rule.
+        r = self.run_loop("normal", env=self.policy({"tool": "write_file", "action": "run"},
+                                                    {"tool": "run_command", "action": "refuse"}))
+        names = [t["function"]["name"] for t in r.requests[0]["body"]["tools"]]
+        self.assertNotIn("run_command", names)
+        self.assertIn("(refused by policy: rule 2)", r.err)
+
+    def test_first_match_decides(self):
+        r = self.run_loop("normal", env=self.policy({"tool": "write_file", "action": "run"},
+                                                    {"tool": "run_command", "action": "refuse"},
+                                                    {"tool": "run_command", "action": "run"}))
+        self.assertIn("(refused by policy: rule 2)", r.err)
+
+
+class TestPathRules(PolicyTest):
+    """14. A path rule matches the file a call would touch, however its path
+    is spelled. The example policy asks before writing under src."""
+
+    def test_example_policy(self):
+        r = self.run_loop("path_rule", env={"POLICY_FILE": str(EXAMPLE_POLICY)})
+        self.assertEqual(r.rc, 0, r.err)
+        refused = [l for l in r.err.splitlines() if l.startswith("x write_file")]
+        self.assertEqual(len(refused), 3, r.err)
+        self.assertTrue(all(l.endswith("(refused: no one to ask)") for l in refused))
+        self.assertIn('+ write_file {"path": "notes.txt"', r.err)
+        self.assertFalse((r.work / "src").exists())
+        self.assertTrue((r.work / "notes.txt").is_file())
+
+    def test_example_policy_yes(self):
+        r = self.run_loop("src_write", env={"POLICY_FILE": str(EXAMPLE_POLICY)}, tty=["y"])
+        self.assertIn('? write_file {"path": "src/a.py"', r.err)
+        self.assertEqual((r.work / "src" / "a.py").read_text(), "a")
+
+    def test_absolute_path_matches(self):
+        r = self.run_loop("src_write", env=self.policy(
+            {"tool": "write_file", "path": "src/*", "action": "refuse"},
+            {"tool": "write_file", "action": "run"}))
+        self.assertIn("(refused by policy: rule 1)", r.err)
+
+    def test_odd_paths_match(self):
+        # The rule sees the path the tool will use, so neither slips past.
+        r = self.run_loop("src_write_odd_paths", env=self.policy(
+            {"tool": "write_file", "path": "src/*.py", "action": "refuse"},
+            {"tool": "write_file", "action": "run"}))
+        self.assertEqual(r.err.count("(refused by policy: rule 1)"), 2, r.err)
+        self.assertFalse((r.work / "src").exists())
+
+    def test_path_outside_skips_the_path_rule(self):
+        # A path outside the working directory matches no path rule. The call
+        # falls through to the next rule, and the tool itself refuses it.
+        r = self.run_loop("path_outside", env=self.policy(
+            {"tool": "write_file", "path": "*", "action": "refuse"},
+            {"tool": "write_file", "action": "run"}))
+        self.assertIn('+ write_file {"path": "../outside.txt"', r.err)
+        self.assertIn("outside the working directory", tool_results(r, 1)[0]["content"])
+
+    def test_dangling_link_is_resolved(self):
+        # lib/a.py is a link to src/a.py, which does not exist yet. Writing
+        # through the link creates src/a.py, so a rule for src/* applies.
+        os.mkdir(Path(self.work) / "lib")
+        os.symlink("../src/a.py", Path(self.work) / "lib" / "a.py")
+        r = self.run_loop("lib_write", env=self.policy(
+            {"tool": "write_file", "path": "src/*", "action": "refuse"},
+            {"tool": "write_file", "action": "run"}))
+        self.assertIn("(refused by policy: rule 1)", r.err)
+
+    def test_path_through_a_link_matches(self):
+        # lib is a symbolic link to src, so lib/a.py is the file src/a.py.
+        os.mkdir(Path(self.work) / "src")
+        os.symlink("src", Path(self.work) / "lib")
+        r = self.run_loop("src_write", env=self.policy(
+            {"tool": "write_file", "path": "lib/*", "action": "refuse"},
+            {"tool": "write_file", "action": "run"}))
+        # The rule names lib, the call names src: the file is the same, but
+        # the rule matches the resolved path, src/a.py, so it does not apply.
+        self.assertIn("+ write_file", r.err)
+        r = self.run_loop("src_write", env=self.policy(
+            {"tool": "write_file", "path": "src/*", "action": "refuse"},
+            {"tool": "write_file", "action": "run"}))
+        self.assertIn("(refused by policy: rule 1)", r.err)
+
+
+class TestBrokenPolicy(PolicyTest):
+    """15. A broken policy stops the loop at startup, with exit code 3 and the
+    rule and what is wrong with it."""
+
+    def check(self, text, message):
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(text)
+        r = self.run_loop("answer", env={"POLICY_FILE": str(path)})
+        self.assertEqual(r.rc, 3, r.err)
+        self.assertIn(message, r.err)
+        self.assertEqual(r.requests, [], "nothing is sent to the model")
+
+    def test_missing_file(self):
+        r = self.run_loop("answer", env={"POLICY_FILE": "/nonexistent/policy.json"})
+        self.assertEqual(r.rc, 3)
+        self.assertIn("could not be read", r.err)
+
+    def test_not_json(self):
+        self.check("{rules", "could not be read")
+
+    def test_not_a_list_of_rules(self):
+        self.check('{"rules": {}}', 'the file must be {"rules": [...]}')
+
+    def test_unknown_field(self):
+        self.check('{"rules": [{"tool": "read_file", "action": "run", "when": "always"}]}',
+                   "rule 1: 'when' is not a field of a rule")
+
+    def test_unknown_action(self):
+        self.check('{"rules": [{"tool": "read_file", "action": "run"}, {"tool": "write_file", "action": "allow"}]}',
+                   "rule 2: the action must be one of run, ask, refuse")
+
+    def test_tool_not_loaded(self):
+        self.check('{"rules": [{"tool": "read_flie", "action": "run"}]}', "rule 1: there is no tool named 'read_flie'")
+
+    def test_path_not_text(self):
+        self.check('{"rules": [{"tool": "read_file", "path": 5, "action": "ask"}]}', "rule 1: the path must be text")
+
+    def test_note_not_text(self):
+        self.check('{"rules": [{"tool": "read_file", "note": ["x"], "action": "ask"}]}', "rule 1: the note must be text")
+
+    def test_path_on_a_tool_without_one(self):
+        self.check('{"rules": [{"tool": "run_command", "path": "src/*", "action": "ask"}]}',
+                   "rule 1: run_command has no path argument")
+
+
+class TestStepLimit(LoopTest):
+    """16. The step limit: the loop stops after MAX_STEPS calls to the model."""
+
+    def test_limit_reached(self):
+        r = self.run_loop("normal", env={"MAX_STEPS": "2"})
+        self.assertEqual(r.rc, 4, r.err)
+        self.assertIn("stopped: the step limit of 2 calls to the model was reached", r.err)
+        self.assertEqual(len(r.requests), 2)
+        self.assertEqual(r.out, "")
+
+    def test_limit_not_reached(self):
+        self.assertEqual(self.run_loop("normal", env={"MAX_STEPS": "3"}).rc, 0)
+
+    def test_empty_reply_counts(self):
+        r = self.run_loop("empty_once", env={"MAX_STEPS": "1"})
+        self.assertEqual(r.rc, 4, r.err)
+
+    def test_bad_values(self):
+        for value in ("0", "-1", "ten", "2.5", "", "\u00b2"):
+            r = self.run_loop("answer", env={"MAX_STEPS": value})
+            self.assertEqual(r.rc, 2, value)
+            self.assertIn("MAX_STEPS must be a whole number greater than 0", r.err)
+
+
+def run_tool_on_terminal(work, name, args, typed):
+    """Run one tool directly, with a pseudo-terminal of its own, on which the
+    person types typed. Returns (exit code, output, what the terminal showed)."""
+    master, slave = os.openpty()
+    os.write(master, typed.encode())
+    proc = subprocess.run([str(TOOLS / name)], input=json.dumps(args), cwd=work,
+                          capture_output=True, text=True, timeout=30, start_new_session=True,
+                          preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0),
+                          pass_fds=(slave,))
+    os.close(slave)
+    return proc.returncode, proc.stdout, read_all(master)
+
+
+class TestAskHuman(LoopTest):
+    """17. ask_human asks on the terminal and returns the answer. With no
+    terminal, it says no person is available."""
+
+    def test_answer(self):
+        rc, out, shown = run_tool_on_terminal(self.work, "ask_human", {"question": "Which colour?"}, "blue\n")
+        self.assertEqual((rc, out), (0, "blue\n"))
+        self.assertIn("The model asks: Which colour?", shown)
+
+    def test_control_characters_removed(self):
+        # An escape sequence that would clear the screen is not passed on.
+        rc, out, shown = run_tool_on_terminal(self.work, "ask_human",
+                                              {"question": "Ready?\u001b[2J\rAllow"}, "yes\n")
+        self.assertEqual(rc, 0)
+        self.assertIn("The model asks: Ready?[2JAllow", shown)
+        self.assertNotIn("\u001b", shown)
+
+    def test_empty_answer(self):
+        rc, out, _ = run_tool_on_terminal(self.work, "ask_human", {"question": "Which colour?"}, "   \n")
+        self.assertEqual((rc, out), (0, "the person gave no answer\n"))
+
+    def test_no_terminal(self):
+        proc = subprocess.run([str(TOOLS / "ask_human")], input='{"question": "Which colour?"}', cwd=self.work,
+                              capture_output=True, text=True, timeout=30, start_new_session=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "error: no person is available to answer. There is no terminal.\n")
+
+    def test_through_the_loop(self):
+        r = self.run_loop("ask_human", env={"POLICY_FILE": str(POLICY)}, tty=["blue"])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(tool_results(r, 1)[0]["content"], "exit 0\nblue")
 
 
 # Run every test when this file is run as a program. verbosity=2 prints one

@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Pragmatic AI: An AI Agent From the Loop Up
+# https://github.com/randrick/agent-from-the-loop-up
+# Copyright (c) 2026 Ray Andrick
+# SPDX-License-Identifier: MIT
+# Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
+#
+# Tool: ask_human. Ask the person at the terminal a question and return the
+# line they type.
+#
+# The tool protocol (the same for every tool):
+#   ask_human --schema    print this tool's description as JSON, then exit 0
+#   ask_human < args      read {"question": "..."} on standard input, ask it
+#                         on the terminal, print the answer, exit 0; or print
+#                         "error: ..." and exit 1
+#
+# The model decides whether to call this tool. Whether it may is up to the
+# policy, as for every other tool.
+
+# New to bash? docs/READING-BASH.md explains the syntax this file uses.
+
+# -u: an unset variable is an error. pipefail: a pipeline fails if any part of
+# it fails.
+set -uo pipefail
+
+# Asked to describe itself: print the description and stop.
+if [[ ${1:-} == --schema ]]; then
+    cat <<'JSON'
+{"type": "function", "function": {
+  "name": "ask_human",
+  "description": "Ask the person at the terminal a question and return their answer. Use it when you need a decision or a fact that only the person has.",
+  "parameters": {"type": "object", "required": ["question"],
+    "properties": {"question": {"type": "string", "description": "the question to ask, in plain words"}}}}}
+JSON
+    exit 0
+fi
+
+# Read the question from the arguments on standard input.
+question=$(jq -r '.question // empty') || {
+    echo 'error: the arguments are not valid JSON. Send one JSON object with a "question" string.'
+    exit 1
+}
+if [[ -z $question ]]; then
+    echo "error: question is empty. Send the question to ask."
+    exit 1
+fi
+
+# The person is at /dev/tty, the terminal the loop was started from. Standard
+# input carries the arguments, so it cannot be used for the answer.
+# "true </dev/tty" opens the terminal and does nothing else. It fails when
+# there is no terminal, as in a container run without -it. 2>/dev/null hides
+# the shell's own message about that.
+if ! { true </dev/tty; } 2>/dev/null; then
+    echo "error: no person is available to answer. There is no terminal."
+    exit 1
+fi
+
+# The question comes from the model. Remove control characters from it, all
+# but the new line, so it cannot move the cursor, change colours or draw
+# something that looks like the loop's own approval question.
+#   tr -d SET   delete every character in SET; \000-\011 is a range of
+#               characters by their octal codes, \012 (new line) is left out
+question=$(printf '%s' "$question" | tr -d '\000-\011\013-\037\177')
+
+# Ask, and read one line.
+#   printf '%s'   print the text exactly as it is
+#   read -r       read one line, keeping any backslashes in it
+#   IFS=          keep spaces at the start and end of the line
+# read fails at the end of input, and the answer is then empty.
+printf '\nThe model asks: %s\nYour answer: ' "$question" >/dev/tty
+IFS= read -r answer </dev/tty || answer=""
+
+# ${answer//[[:space:]]/} is the answer with every space and tab removed, so
+# an answer of only spaces counts as empty.
+if [[ -z ${answer//[[:space:]]/} ]]; then
+    echo "the person gave no answer"
+else
+    printf '%s\n' "$answer"
+fi

@@ -144,16 +144,17 @@ How the loop uses the rules:
 
 - **The first rule that matches decides.** A rule matches a call when its `tool` is the call's tool and, if it has a `path`, the call's path matches it. Rules are numbered from 1, in the order they appear.
 - **No match means refuse.** A tool the policy does not mention is refused. A tool added to the tools directory does nothing until a rule lets it run or ask.
-- **A broken policy stops the loop at startup** with exit code 3, as a broken tool does: a file that is not valid JSON, a rule with a field the table does not list, a missing or unknown `action`, a `tool` that is not loaded, or a `path` on a tool with no `path` argument. The message names the rule and what is wrong with it.
+- **A broken policy stops the loop at startup** with exit code 3, as a broken tool does: a file that cannot be read or is not valid JSON, a file that is not `{"rules": [...]}`, a rule with a field the table does not list, a missing or unknown `action`, a `tool` that is not loaded, a `path` on a tool with no `path` argument, or a `path` or `note` that is not text. The message names the rule and what is wrong with it.
 
 ### Path rules
 
 A `path` pattern is matched against the file the call would touch, as the file tools see it:
 
-1. The call's `path` is taken relative to the working directory, unless it is absolute.
-2. It is resolved: `.` and `..` are removed and symbolic links are followed, as the file tools do for their own boundary check.
-3. If the result is outside the working directory, no path rule matches it. The tool refuses such a path anyway.
-4. Otherwise the path relative to the working directory is matched against the pattern. `*` matches any run of characters, `/` included, and `?` matches one character.
+1. A NUL character is dropped and new lines at the end are removed, as the bash file tools do before they use a path (bugs 1 and 2 in [KNOWN-BUGS.md](KNOWN-BUGS.md)). The rule must see the file the tool will touch.
+2. The call's `path` is taken relative to the working directory, unless it is absolute.
+3. It is resolved: `.` and `..` are removed and symbolic links are followed, as the file tools do for their own boundary check.
+4. If the result is outside the working directory, no path rule matches it. The tool refuses such a path anyway.
+5. Otherwise the path relative to the working directory is matched against the pattern. `*` matches any run of characters, `/` included, and `?` matches one character.
 
 So `src/*` matches `src/a.py`, `./src/a.py`, `/work/src/lib/b.py` and `docs/../src/a.py`, all of which touch a file under `src`. Matching the text of the argument as it arrived would let `./src/a.py` slip past a rule written for `src/*`.
 
@@ -186,6 +187,8 @@ Allow this call? [y/N]
 - The loop waits as long as it takes. There is no time limit on a person.
 - Ctrl-C while the loop waits ends the run with exit code 130, as at any other time.
 - The loop asks on `/dev/tty`, the terminal it was started from, whatever its standard input is. If it cannot open `/dev/tty`, there is no person to ask, and the call is refused.
+- Anything typed before the question appears is thrown away. Only an answer typed after the person has seen the call counts, so a `y` pressed while the model was working approves nothing.
+- If standard error is not the terminal, for example because it goes to a file, the loop also writes the `?` line on the terminal, above the question.
 
 In a container, the loop has a terminal only when Docker gives it one: `docker run -it`. Without `-it`, every call the policy sends to a person is refused, and the result says why.
 
@@ -257,7 +260,7 @@ The result of a call goes back to the model as one message:
 | `read_file` | `path` | Returns the file's content, whole. | Only files inside the working directory. |
 | `write_file` | `path`, `content` | Creates the file, or replaces it, with exactly that content. Creates missing directories. Writes a temporary file and moves it into place, so a failed write leaves any earlier file as it was. | Only files inside the working directory. |
 | `edit_file` | `path`, `old_text`, `new_text` | Replaces one exact occurrence of `old_text` with `new_text`. Fails if `old_text` is missing or occurs more than once. Like `write_file`, replaces the file in one step, so a failed edit leaves it as it was. | Only existing files inside the working directory. |
-| `ask_human` | `question` | Writes the question on the terminal (`/dev/tty`) and returns the line the person types. | Needs a terminal. With none, it fails and says no person is available. An empty answer is returned as "the person gave no answer". |
+| `ask_human` | `question` | Writes the question on the terminal (`/dev/tty`), without its control characters, and returns the line the person types. | Needs a terminal. With none, it fails and says no person is available. An empty answer is returned as "the person gave no answer". |
 
 `run_command` can do everything the three file tools do. The file tools exist for control: a call to `write_file` tells the loop what is being done and to which file, so a rule can allow it, or ask about it, by path. A `run_command` call tells the loop only that some command will run.
 

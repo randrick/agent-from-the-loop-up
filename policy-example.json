@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {"tool": "read_file",   "action": "run"},
+    {"tool": "write_file",  "path": "src/*", "action": "ask",
+     "note": "Files under src are asked about first."},
+    {"tool": "edit_file",   "path": "src/*", "action": "ask"},
+    {"tool": "write_file",  "action": "run"},
+    {"tool": "edit_file",   "action": "run"},
+    {"tool": "run_command", "action": "ask",
+     "note": "The loop cannot read a shell command, so a person reads it."},
+    {"tool": "ask_human",   "action": "run"}
+  ]
+}

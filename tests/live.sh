@@ -7,8 +7,10 @@
 #
 # Live check for loop.py: one trivial request through your real LLM. It
 # confirms that the API can be reached, the model exists, and the model can
-# call a tool by name with a call that passes the loop's check ("+" on
-# standard error; a refused call shows "!"). It checks only that the loop
+# call a tool by name with a call that passes the loop's check and its policy
+# ("+" on standard error; a malformed call shows "!", a refused one "x"). It
+# asks for write_file, which the default policy runs without asking, so the
+# check needs no terminal and no answer from you. It checks only that the loop
 # completed. It never judges what the model said, because a real model words
 # its answer differently every run.
 #
@@ -33,12 +35,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/work"
 
-echo "# Asking the model to run one command with the run_command tool. Without a GPU this can take minutes."
+echo "# Asking the model to write one file with the write_file tool. Without a GPU this can take minutes."
 # Run the loop inside the scratch directory. The parentheses keep the cd from
 # changing directory for the rest of this script. The final answer goes to
 # the file "out". The "+" lines and any error go to the file "err".
 (cd "$tmp/work" &&
-    "$loop" "Run this shell command: echo loop-ok. Then tell me what it printed." \
+    "$loop" "Use the write_file tool to create check.txt containing loop-ok. Then tell me you did." \
         >"$tmp/out" 2>"$tmp/err")
 rc=$?
 
@@ -62,7 +64,7 @@ check() {
 # test -eq compares two numbers. grep -q looks for a line that starts with
 # "+ run_command ". test -s is true for a file that is not empty.
 check "the loop reached the LLM and exited 0" test "$rc" -eq 0
-check "the model called the run_command tool by name, and it ran" grep -q '^+ run_command ' "$tmp/err"
+check "the model called the write_file tool by name, and it ran" grep -q '^+ write_file ' "$tmp/err"
 check "the model gave a final answer" test -s "$tmp/out"
 
 echo

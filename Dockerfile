@@ -12,11 +12,12 @@
 # On a Linux machine, loop.py could run directly on the host. It runs in a
 # container here for two reasons:
 # - Readers can try the examples without a Linux machine.
-# - The container is the only protection this stage has. The loop runs every
-#   well-formed tool call the model asks for, with the rights of whoever
-#   started it. Asked to "clean up my home directory", a model could run
-#   rm -rf ~ through the run_command tool by mistake. On the host, that deletes your
-#   files. In here, it deletes the container's.
+# - The container is still the only thing that limits what a call can do once
+#   it runs. The policy asks you before every run_command call, but a call you
+#   approve runs with the rights of whoever started the loop. Asked to "clean
+#   up my home directory", a model could ask for rm -rf ~ by mistake, and a
+#   tired yes would run it. On the host, that deletes your files. In here, it
+#   deletes the container's.
 #
 # Reading this file
 #
@@ -41,13 +42,14 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends bash ca-certificates jq python3 \
  && rm -rf /var/lib/apt/lists/*
 
-# The loop and its tools, side by side, as in the repo. The loop finds its
-# tools in the tools directory beside it, through the link below.
+# The loop, its tools and its policies, side by side, as in the repo. The
+# loop finds its tools and policy.json beside it, through the link below.
 # --chmod=755 makes the copied files executable. "ln -s" makes
 # /usr/local/bin/loop.py a link to the real file, so loop.py can be run by
 # name from anywhere.
 COPY --chmod=755 loop.py /opt/loop-up/loop.py
 COPY --chmod=755 tools /opt/loop-up/tools
+COPY --chmod=644 policy.json policy-example.json /opt/loop-up/
 RUN ln -s /opt/loop-up/loop.py /usr/local/bin/loop.py
 
 # The tests, so they can run in the same container as the loop (see the README).
