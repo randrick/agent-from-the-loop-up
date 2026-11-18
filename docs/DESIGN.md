@@ -37,6 +37,7 @@ Each of these belongs to a later article and is not built at stage 2:
 | Taking root away, cutting the network, limiting CPU, memory and disk. Limiting what an approved `run_command` can do. | The sandbox |
 | Bounding one call's output. | The context view |
 | Checking the answer. | Monitors |
+| A check written as a program: a hook that runs before a call or after it, and a model that judges calls as well as answers. A rule here can only name a tool and, for a file tool, a path. | Monitors |
 | Judging a model's own refusals. Stage 2 shows they can't be relied on. It does not rank models. | Choosing the model |
 | Per-tenant policy. | Not assigned yet |
 
@@ -357,7 +358,7 @@ Open at stage 2:
 | Nothing judges the model. | The live check confirms that a model can call a tool. Nothing tells a good model from a poor one, and a model's own refusals cannot be relied on. | Choosing the model |
 | One call's output goes into the conversation whole. | A `read_file` call on a 30 MB file, or a `run_command` call that prints 30 MB, adds 30 MB to every later request. | The context view |
 | One policy for everyone. | There is one policy file. Article 1's per-tenant `policy.json` waits for tenants. | Not assigned yet |
-| Checking a call is shallow. | The loop checks that arguments are present and of the right type, and a path rule reads the `path` of a file call. It does not judge any other value. | Not assigned yet |
+| Checking a call is shallow. | The loop checks that arguments are present and of the right type, and a path rule reads the `path` of a file call. It does not judge any other value. A rule cannot be a program: nothing runs a check of its own on a call before it runs, or on its result after. | Monitors |
 | No time limit or retry on the LLM request. | A request that hangs, hangs the loop. One failed request ends the run. | Not assigned yet |
 | Tool output is held in memory. | A tool that never stops printing grows the loop's memory until the tool ends or is stopped. | Not assigned yet |
 | A reply cut off by the model's output limit is taken as the final answer. | The loop ignores why the model stopped, so half an answer is printed as if it were whole. | Not assigned yet |
