@@ -188,7 +188,7 @@ Here are both outputs:
 The script uses the classic Fibonacci algorithm where each number is the sum of the two preceding ones, starting from 0 and 1.
 ````
 
-Your run will differ, because the model chooses its own calls each time. In this one the model made six calls. The three file calls ran without asking. Both `run_command` calls stopped and waited for my `y`. Answer anything else and the call is refused, and the model is told so.
+Your run will differ, because the model chooses its own calls each time. In this one the model made five tool calls. The three file calls ran without asking. Both `run_command` calls stopped and waited for my `y`. Answer anything else and the call is refused, and the model is told so.
 
 ### Trying a path rule
 
