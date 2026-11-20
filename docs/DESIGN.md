@@ -11,7 +11,7 @@ The series builds toward four goals, set out in [Article 1](https://www.linkedin
 | Goal | Meaning | At stage 2 |
 |---|---|---|
 | 1. OS first | Use what the operating system already provides before writing anything in a general-purpose language. | Met. Each tool is a separate program. The loop starts it as a process, passes it text and reads its output and exit code. |
-| 2. State you can read | The system's state is files and text. | Not yet. The policy is a file. The conversation lives in the loop's memory and is gone when the loop exits. A pending approval is a question on the terminal. It becomes a file with The record. |
+| 2. State you can read | The system's state is files and text. | Not yet. The policy is a file. The conversation lives in the loop's memory and is gone when the loop exits. An approval is asked and answered at the terminal, and nothing keeps it. |
 | 3. Policy lives in the loop | A rule in the prompt is a request. A rule in the loop is a fact. | Met. Every call passes a policy the loop reads from a file, before it runs. The model never sees the policy and cannot change it. What the policy cannot do is read a `run_command` string, so it sends that tool to a person. |
 | 4. Multi-tenant from day one | Each user's or team's files, memory and sessions are kept apart from everyone else's. | Not yet. There is one user and one policy file. |
 
@@ -31,7 +31,7 @@ Each of these belongs to a later article and is not built at stage 2:
 
 | Left out | Article |
 |---|---|
-| Writing approvals and refusals down. A pending approval as a file. | The record |
+| Writing approvals and refusals down. | The record |
 | Remembering an approval from one run to the next, such as "always allow this". | Memory |
 | Time limits on tools. A process a tool leaves in the background. Ctrl-C leaving a command behind outside a container. | The sandbox |
 | Taking root away, cutting the network, limiting CPU, memory and disk. Limiting what an approved `run_command` can do. | The sandbox |
@@ -316,7 +316,7 @@ With it, the file tools run anywhere in the working directory except under `src`
 | A refusal does not end the run. | The model may find another way. A model that keeps trying runs into the step limit. |
 | A refusal's message states what happened and gives no instruction. | Advice to the model would be a request. The loop enforces the refusal whatever the model does next. |
 | A tool the policy can only refuse is not offered. | The model sees only what it may use. Offering a tool that will always be refused wastes the model's calls and the prompt's space. |
-| Approval happens at the terminal. | It keeps stage 2 to one command. A pending approval as a file needs something to watch for the answer, and it arrives with The record. |
+| Approval happens at the terminal. | It keeps stage 2 to one command. |
 | Approval is asked on `/dev/tty`. | The terminal is where the person is, whatever the loop's standard input is. With no terminal, no one can approve, so the call is refused. |
 | A person has no time limit. | Approval is a real stop. A run waiting on a person costs nothing. |
 | `ask_human` is an ordinary tool. | It is a file in the tools directory, with a description, and policy decides whether the model may use it, like any other tool. |
@@ -341,7 +341,6 @@ Open at stage 2:
 | Limit | What happens | Addressed in |
 |---|---|---|
 | The loop cannot read a `run_command` call. | Policy can send every command to a person, and the default does. Once the person says yes, the command runs as root and the loop does not know what it does. | The sandbox |
-| A pending approval is not a file. | The loop asks at the terminal. With no terminal, every call that needs approval is refused. | The record |
 | Nothing is written down. | The conversation, every approval and every refusal exist only while the loop runs. | The record |
 | An approval covers one call. | Every `run_command` call asks, in every run. Nothing like "always allow this" is kept. | Memory |
 | The conversation grows with every step. | Every reply and every tool result is added. Nothing shortens it, so a long run stops fitting in the model's context. | The context view |
