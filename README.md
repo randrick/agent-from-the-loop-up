@@ -50,7 +50,7 @@ Thinking is off by default because Ollama is much faster that way with the model
 
 1. [An AI Agent From the Loop Up: Why I Built My Own](https://www.linkedin.com/pulse/ai-agent-from-loop-up-why-i-built-my-own-ray-andrick-s9ife) (no code)
 2. [An AI Agent From the Loop Up: The Bare Loop](https://www.linkedin.com/pulse/ai-agent-from-loop-up-bare-ray-andrick-pssdc) (tag `article-02`)
-3. Tools (tag `article-03`)
+3. [An AI Agent From the Loop Up: Tools](https://www.linkedin.com/pulse/ai-agent-from-loop-up-tools-ray-andrick-lpx5f) (tag `article-03`)
 
 ## Article 3: tools
 
