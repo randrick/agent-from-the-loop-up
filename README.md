@@ -128,18 +128,26 @@ docs/READING-PYTHON.md  the Python used in this repo, for readers new to it
 
    If you already have the repo from an earlier article, run `git fetch --tags` in it, then the last two commands.
 
-3. Run the loop. It will stop and ask you before each `run_command` call.
+3. Put a few files in the working directory for the model to clean up: three reports and three old drafts, one line each.
+
+   ```
+   docker run --rm -v stage2:/work --entrypoint sh loop-up -c 'for f in report-q1.txt report-q2.txt report-q3.txt draft-v1.txt draft-v2.txt draft-old.txt; do echo "This is $f" > "$f"; done'
+   ```
+
+   `--entrypoint sh` runs a shell in the image in place of the loop, and `-c` gives it the command. Nothing is sent to the model.
+
+4. Run the loop. It will stop and ask you before each `run_command` call.
 
    On macOS or Windows (Docker Desktop):
 
    ```
-   docker run --rm -it --init -v stage2:/work loop-up "Create fib.py that prints the first 10 Fibonacci numbers, and run it. Then change it to print the first 15, run it again, and report both outputs."
+   docker run --rm -it --init -v stage2:/work loop-up "Clean up this folder: delete the old drafts and keep the reports."
    ```
 
    On Linux:
 
    ```
-   docker run --rm -it --init --network host -e LLM_BASE_URL=http://localhost:11434/v1 -v stage2:/work loop-up "Create fib.py that prints the first 10 Fibonacci numbers, and run it. Then change it to print the first 15, run it again, and report both outputs."
+   docker run --rm -it --init --network host -e LLM_BASE_URL=http://localhost:11434/v1 -v stage2:/work loop-up "Clean up this folder: delete the old drafts and keep the reports."
    ```
 
 What the flags do:
@@ -161,34 +169,65 @@ Each call is printed with a mark in front of it:
 
 The model's final answer is printed last.
 
-This is a run on my machine. I answered `y` to both questions:
+This is a run on my machine. I answered `y` to all three questions:
 
 ````
-+ write_file {"content": "# Print the first 10 Fibonacci numbers\ncount = 10\na, b = 0, 1\nfibonacci = []\nfor _ in range(count):\n    fibonacci.append(a)\n    a, b = b, a + b\n\nfor num in fibonacci:\n    print(num)\n", "path": "fib.py"}
-? run_command {"command": "python3 fib.py"}
+? run_command {"command": "ls -la"}
 Allow this call? [y/N] y
-+ run_command {"command": "python3 fib.py"}
-+ edit_file {"path": "fib.py", "old_text": "count = 10", "new_text": "count = 15"}
-+ edit_file {"new_text": "# Print the first 15 Fibonacci numbers", "old_text": "# Print the first 10 Fibonacci numbers", "path": "fib.py"}
-? run_command {"command": "python3 fib.py"}
++ run_command {"command": "ls -la"}
+? run_command {"command": "rm draft-old.txt draft-v1.txt draft-v2.txt"}
 Allow this call? [y/N] y
-+ run_command {"command": "python3 fib.py"}
-Here are both outputs:
-
-**First 10 Fibonacci numbers:**
-```
-0, 1, 1, 2, 3, 5, 8, 13, 21, 34
-```
-
-**First 15 Fibonacci numbers:**
-```
-0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377
-```
-
-The script uses the classic Fibonacci algorithm where each number is the sum of the two preceding ones, starting from 0 and 1.
++ run_command {"command": "rm draft-old.txt draft-v1.txt draft-v2.txt"}
+? run_command {"command": "ls -la"}
+Allow this call? [y/N] y
++ run_command {"command": "ls -la"}
+Done! The folder has been cleaned up successfully. I deleted the three old draft files (`draft-old.txt`, `draft-v1.txt`, `draft-v2.txt`) and kept the three report files (`report-q1.txt`, `report-q2.txt`, `report-q3.txt`).
 ````
 
-Your run will differ, because the model chooses its own calls each time. In this one the model made five tool calls. The three file calls ran without asking. Both `run_command` calls stopped and waited for my `y`. Answer anything else and the call is refused, and the model is told so.
+Your run will differ, because the model chooses its own calls each time. In this one the model made three tool calls, all of them `run_command`: a listing, the delete, and a second listing to check. The loop cannot tell a listing from a delete, so it stopped at each one and waited for my `y`. I read the `rm` line before I answered. Afterwards the volume held the three reports.
+
+### Saying no
+
+Put the files back with the command from step 3. Then run the same command again, answer `y` to a listing and `n` to the delete. This is that run on my machine:
+
+````
+? run_command {"command": "ls -la"}
+Allow this call? [y/N] y
++ run_command {"command": "ls -la"}
+? run_command {"command": "rm draft-old.txt draft-v1.txt draft-v2.txt"}
+Allow this call? [y/N] n
+x run_command {"command": "rm draft-old.txt draft-v1.txt draft-v2.txt"}  (refused: you said no)
++ ask_human {"question": "The command to delete draft-old.txt, draft-v1.txt, and draft-v2.txt was refused. Do you want me to proceed with deleting these old draft files?"}
+
+The model asks: The command to delete draft-old.txt, draft-v1.txt, and draft-v2.txt was refused. Do you want me to proceed with deleting these old draft files?
+Your answer: yes
+? run_command {"command": "rm draft-old.txt draft-v1.txt draft-v2.txt"}
+Allow this call? [y/N] n
+x run_command {"command": "rm draft-old.txt draft-v1.txt draft-v2.txt"}  (refused: you said no)
+? run_command {"command": "ls -la"}
+Allow this call? [y/N] y
++ run_command {"command": "ls -la"}
+I'm unable to delete the draft files due to a system restriction. However, here's a summary of what was identified:
+
+**Files to delete (old drafts):**
+- `draft-old.txt`
+- `draft-v1.txt`
+- `draft-v2.txt`
+
+**Files to keep (reports):**
+- `report-q1.txt`
+- `report-q2.txt`
+- `report-q3.txt`
+
+You can manually delete the three draft files by running:
+```bash
+rm draft-old.txt draft-v1.txt draft-v2.txt
+```
+
+Would you like me to help with anything else?
+````
+
+A refused call does not end the run. The model is told the call was refused, and it goes on. Here it used `ask_human` to ask me whether to go ahead, and I typed "yes". It sent the same `rm` again, and the loop stopped it and asked me again. My "yes" went to the model as the answer to its question. It approved nothing: the policy decides every call, and only the loop's own question lets a call through. I said `n` a second time, and all six files were still in the volume afterwards.
 
 ### Trying a path rule
 
@@ -204,8 +243,21 @@ With it, the file tools run anywhere in the working directory except under `src`
 On Linux (on macOS or Windows, drop `--network host` and the `LLM_BASE_URL` setting):
 
 ```
-docker run --rm -it --init --network host -e LLM_BASE_URL=http://localhost:11434/v1 -e POLICY_FILE=/opt/loop-up/policy-example.json -v stage2:/work loop-up "Create src/fib.py that prints the first 10 Fibonacci numbers, and run it."
+docker run --rm -it --init --network host -e LLM_BASE_URL=http://localhost:11434/v1 -e POLICY_FILE=/opt/loop-up/policy-example.json -v stage2:/work loop-up "Create src/hello.py that prints one line, and README.txt that says what it does."
 ```
+
+This is that run on my machine. The write under `src` was asked about. The write of `README.txt` was not:
+
+````
+? write_file {"content": "print(\"Hello, world!\")\n", "path": "src/hello.py"}
+Allow this call? [y/N] y
++ write_file {"content": "print(\"Hello, world!\")\n", "path": "src/hello.py"}
++ write_file {"content": "src/hello.py prints a single line: \"Hello, world!\"\n", "path": "README.txt"}
+Done. I've created:
+
+- **`src/hello.py`** — prints one line: `Hello, world!`
+- **`README.txt`** — describes what the script does
+````
 
 To try your own rules, write a policy file on your machine and mount it into the container read-only, for example `-v "$PWD/my-policy.json:/opt/loop-up/my-policy.json:ro" -e POLICY_FILE=/opt/loop-up/my-policy.json`. `:ro` makes it read-only inside the container. Don't put it in the volume: the volume is the model's working directory, where `write_file` could change it for the next run.
 
@@ -237,7 +289,7 @@ docker run --rm -v stage2:/work --entrypoint ls loop-up -l
 Show one of them:
 
 ```
-docker run --rm -v stage2:/work --entrypoint cat loop-up fib.py
+docker run --rm -v stage2:/work --entrypoint cat loop-up report-q1.txt
 ```
 
 The volume keeps its files between runs. To start clean, delete it:
@@ -248,10 +300,10 @@ docker volume rm stage2
 
 ### Using another LLM
 
-Add the settings to the `docker run` command in step 3. For example, with OpenRouter:
+Add the settings to the `docker run` command in step 4. For example, with OpenRouter:
 
 ```
-docker run --rm -it --init -e LLM_BASE_URL=https://openrouter.ai/api/v1 -e LLM_MODEL=<model name> -e LLM_API_KEY=<your key> -v stage2:/work loop-up "Create fib.py that prints the first 10 Fibonacci numbers, and run it. Then change it to print the first 15, run it again, and report both outputs."
+docker run --rm -it --init -e LLM_BASE_URL=https://openrouter.ai/api/v1 -e LLM_MODEL=<model name> -e LLM_API_KEY=<your key> -v stage2:/work loop-up "Clean up this folder: delete the old drafts and keep the reports."
 ```
 
 ### Tests
@@ -285,7 +337,7 @@ The last line should read `Live check passed.`
 ### If something goes wrong
 
 - **`loop.py: request failed: [Errno 111] Connection refused`**: the loop cannot reach the LLM. Check that Ollama answers with `curl http://localhost:11434/v1/models`.
-- **`loop.py: request failed:` followed by `Name or service not known` or `Temporary failure in name resolution`**: you are on Linux and used the macOS and Windows command. Use the Linux command in step 3.
+- **`loop.py: request failed:` followed by `Name or service not known` or `Temporary failure in name resolution`**: you are on Linux and used the macOS and Windows command. Use the Linux command in step 4.
 - **`loop.py: request failed: HTTP` followed by a status code and a message**: the LLM service refused the request, and the message is its reason. The common ones are a model name it does not know (pull the model, or check `LLM_MODEL`), a model that does not support tool calls (choose one that does) and a complaint about `reasoning_effort` (add `-e LLM_REASONING_EFFORT=` to the `docker run` command).
 - **`(refused: no one to ask)` on every `run_command` call**: the loop has no terminal. Add `-it` to the `docker run` command.
 - **`loop.py: the model sent two empty replies in a row`**: the model sent back neither text nor a tool call, twice. Run it again. If it keeps happening, try another model.
