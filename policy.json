@@ -1,4 +1,5 @@
 {
+  "max_steps": 50,
   "rules": [
     {"tool": "read_file",   "action": "run"},
     {"tool": "write_file",  "action": "run"},

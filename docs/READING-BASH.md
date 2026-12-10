@@ -29,6 +29,7 @@ The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file`, `
 | `exit 1` | Stop the script with that exit code. |
 | `exit` | Stop the script with the exit code of the last command it ran. |
 | `--` | Marks the end of a command's options, so a file name that starts with `-` is not taken for an option. |
+| `read -r -p "Question? " answer` | Print the question, then read one line of input into `answer`. |
 | `IFS= read -r line` | Read one line of input into `line`, exactly as typed. `-r` keeps backslashes, and `IFS=` keeps spaces at its start and end. `read` fails at the end of the input. |
 
 ## Input and output
@@ -59,7 +60,8 @@ fi
 
 | You see | True when |
 |---|---|
-| `[[ -z $text ]]` | The text is empty. |
+| `[[ -z $text ]]` | The text is empty. `[[ -n $text ]]` is the opposite: it is not empty. |
+| `[[ $a != y && $a != Y ]]` | Both tests are true. |
 | `[[ $a == $b ]]` | The two are the same text. `!=` is the opposite. |
 | `[[ $text != "$root"/* ]]` | The text does not start with the value of `root` and a slash. On the right-hand side, `*` matches anything. |
 | `[[ -e path ]]` | Something exists at that path. |
@@ -76,6 +78,8 @@ fi
 |---|---|
 | `name() { ... }` | A function: a named group of commands. It is run by writing `name`. |
 | `local x=1` | Inside a function, a name that exists only there. |
+| `for name in a b; do ... done` | Run the commands once for each word, with `name` set to that word. |
+| `command -v docker` | Find a program by name. It fails if there is none. |
 | `shift` | Drop the first argument. The second becomes `$1`. |
 | `trap 'command' EXIT` | Run that command when the script ends, however it ends. |
 | `set -u` | Treat the use of a name that was never set as an error. |

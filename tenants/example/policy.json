@@ -1,0 +1,8 @@
+{
+  "max_steps": 20,
+  "rules": [
+    {"tool": "write_file", "path": "reports/*", "action": "ask",
+     "note": "This tenant's reports are changed only with a person's yes."},
+    {"tool": "edit_file",  "path": "reports/*", "action": "ask"}
+  ]
+}

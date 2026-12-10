@@ -48,6 +48,10 @@ The Python files are `loop.py`, `tools/edit_file`, `tests/test_loop.py` and `tes
 | `any(test(x) for x in items)` | True if the test is true for at least one item. |
 | `for n, x in enumerate(items, 1):` | Go through the items, with `n` counting them from 1. |
 | `lambda: f(x)` | A small function with no name, written where it is used. |
+| `def name(a, **fields):` | A function that also takes any named arguments. They arrive together as the dictionary `fields`, so `name(1, step=2)` gives `fields` as `{"step": 2}`. |
+| `while not f(x):` | Do the indented block again and again, until `f(x)` is true. |
+| `a \| b` | Between numbers, combine their bits. The loop uses it to join the options for opening a file, such as `os.O_WRONLY \| os.O_APPEND`. |
+| `0o700` | A number written in base 8, the way file permissions are written. |
 
 ## When things go wrong
 
@@ -90,7 +94,11 @@ These come with Python. Nothing is installed.
 | `os`, `sys` | The environment, files and paths, the program's arguments and its three streams. |
 | `pathlib` | File paths as objects, such as `Path(__file__).parent`. |
 | `fnmatch` | Matches a name against a pattern such as `src/*`. |
-| `os.open`, `os.write`, `os.close` | Open a file and get its file descriptor, a number the operating system uses for an open file; write bytes to it; close it. The loop uses them for the terminal. |
+| `os.open`, `os.write`, `os.close` | Open a file and get its file descriptor, a number the operating system uses for an open file; write bytes to it; close it. The loop uses them for the terminal and for the record. |
+| `os.mkdir`, `os.fsync` | Create one directory. Ask the operating system to put a file on disk, and wait until it has. |
+| `time`, `datetime` | The time now, and how long something took. |
+| `traceback` | The text Python prints when a program fails. |
+| `resource`, `signal` | Limits on a process, and signals sent to one. The tests use them to cut a write short and to send the loop Ctrl-C. |
 | `fcntl`, `termios` | Control a terminal. The tests use them to give the loop a pseudo-terminal of its own. |
 | `tempfile` | Creates temporary files and directories. |
 | `unittest` | Runs the tests. |

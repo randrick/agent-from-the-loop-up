@@ -11,8 +11,11 @@
 # ("+" on standard error; a malformed call shows "!", a refused one "x"). It
 # asks for write_file, which the default policy runs without asking, so the
 # check needs no terminal and no answer from you. It checks only that the loop
-# completed. It never judges what the model said, because a real model words
-# its answer differently every run.
+# completed and that its record is whole. It never judges what the model
+# said, because a real model words its answer differently every run.
+#
+# The check keeps its record in a scratch directory of its own, under a tenant
+# named live-check, and removes both when it ends. It needs no state volume.
 #
 # Usage:  tests/live.sh
 # Config: LLM_BASE_URL, LLM_MODEL, LLM_API_KEY and LLM_REASONING_EFFORT, the same
@@ -33,13 +36,22 @@ if [[ -x $here/../loop.py ]]; then loop=$here/../loop.py; else loop=$(command -v
 # however it ends.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp/work"
+mkdir "$tmp/work" "$tmp/state"
+# In the container image the tools run as another user (TOOL_USER), and the
+# working directory must belong to that user. mktemp made "$tmp" for its
+# owner only, so it is opened up enough for that user to pass through.
+if [[ -n ${TOOL_USER:-} ]]; then
+    chmod 755 "$tmp"
+    chown "$TOOL_USER" "$tmp/work"
+fi
 
 echo "# Asking the model to write one file with the write_file tool. Without a GPU this can take minutes."
 # Run the loop inside the scratch directory. The parentheses keep the cd from
 # changing directory for the rest of this script. The final answer goes to
-# the file "out". The "+" lines and any error go to the file "err".
+# the file "out". The "+" lines and any error go to the file "err". Settings
+# written in front of a command apply to that command only.
 (cd "$tmp/work" &&
+    STATE_DIR="$tmp/state" TENANT=live-check \
     "$loop" "Use the write_file tool to create check.txt containing loop-ok. Then tell me you did." \
         >"$tmp/out" 2>"$tmp/err")
 rc=$?
@@ -66,6 +78,12 @@ check() {
 check "the loop reached the LLM and exited 0" test "$rc" -eq 0
 check "the model called the write_file tool by name, and it ran" grep -q '^+ write_file ' "$tmp/err"
 check "the model gave a final answer" test -s "$tmp/out"
+# The run's record. The * stands for the run id, which is not known ahead.
+# jq -e sets its exit code from the answer: 0 for true. -s reads all the
+# lines as one list, so first and last are the first and last events.
+record=$(echo "$tmp"/state/tenants/live-check/runs/*/record.jsonl)
+check "the record starts with run_started and ends with run_ended" \
+    jq -e -s 'first.event == "run_started" and last.event == "run_ended"' "$record"
 
 echo
 if [[ $fail -eq 0 ]]; then

@@ -1,1 +1,3 @@
 __pycache__/
+# The loop's state directory, when the loop is run outside a container.
+/state/

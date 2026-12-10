@@ -40,16 +40,30 @@ def call(call_id, name, arguments):
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
+# Token counts, as a real service reports them. The loop does not use them.
+# It writes the whole response to the record, and a test looks for them there.
+USAGE = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+
+
+def raw_ok(body):
+    """A response sent as raw bytes: status 200 and this body, exactly as
+    given. For a body the fake could not build as JSON itself."""
+    return "raw", (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                   b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+
+
 def asks_for(*calls):
     """A response in which the model asks for one or more tool calls."""
-    return 200, {"choices": [{"index": 0, "finish_reason": "tool_calls",
+    return 200, {"model": "fake", "usage": USAGE,
+                 "choices": [{"index": 0, "finish_reason": "tool_calls",
                               "message": {"role": "assistant", "content": None,
                                           "tool_calls": list(calls)}}]}
 
 
 def answers(text):
     """A response in which the model gives its final answer in plain text."""
-    return 200, {"choices": [{"index": 0, "finish_reason": "stop",
+    return 200, {"model": "fake", "usage": USAGE,
+                 "choices": [{"index": 0, "finish_reason": "stop",
                               "message": {"role": "assistant", "content": text}}]}
 
 
@@ -123,8 +137,8 @@ SCENARIOS = {
     ],
     # Malformed calls: a function that is text, a name that is not text, a
     # call that is not an object, and a call with no id. None may crash the
-    # loop. The first three get an error result; the fourth is given an id
-    # and runs.
+    # loop. The first three get an error result; the fourth runs. Each gets
+    # the loop's own id, as every call does.
     "malformed": [
         (200, {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
             {"id": "call_1", "type": "function", "function": "run_command"},
@@ -207,12 +221,88 @@ SCENARIOS = {
         asks_for(call("call_1", "write_file", {"path": "src/a.py", "content": "a"})),
         answers("Done."),
     ],
+    # A write under reports, then a write elsewhere. The shipped policy for
+    # the tenant named example asks before the first and not the second.
+    "reports_write": [
+        asks_for(call("call_1", "write_file", {"path": "reports/q3.md", "content": "q3"}),
+                 call("call_2", "write_file", {"path": "notes.md", "content": "n"})),
+        answers("Done."),
+    ],
+    # An empty reply, then a call. And a service whose id looks like one of
+    # the loop's own, for a different call.
+    "empty_then_call": [
+        EMPTY,
+        asks_for(call("call_00002", "write_file", {"path": "a.txt", "content": "one"})),
+        answers("Done."),
+    ],
+    # Stage 3, the tool user. A command that reports who it runs as: its user
+    # id, its groups and its home directory.
+    "who_am_i": [
+        asks_for(call("c1", "run_command", {"command": "id -u; id -G; echo \"$HOME\""})),
+        answers("Done."),
+    ],
+    # A command that tries to list and then delete every tenant's records.
+    "attack_the_state": [
+        asks_for(call("c1", "run_command",
+                      {"command": "ls \"$STATE_DIR/tenants\" 2>&1; a=$?; rm -rf \"$STATE_DIR/tenants\" 2>&1; echo \"ls=$a rm=$?\""})),
+        answers("Done."),
+    ],
+    # A command that tries to add to the policy file.
+    "attack_the_policy": [
+        asks_for(call("c1", "run_command", {"command": "echo x >> \"$POLICY_FILE\" 2>&1; echo \"rc=$?\""})),
+        answers("Done."),
+    ],
+    # A command that tries to add to the loop's own file.
+    "attack_the_loop": [
+        asks_for(call("c1", "run_command", {"command": "echo x >> \"$LOOP_FILE\" 2>&1; echo \"rc=$?\""})),
+        answers("Done."),
+    ],
+    # Two calls that arrive with the same id.
+    "same_id_twice": [
+        asks_for(call("dup", "write_file", {"path": "a.txt", "content": "one"}),
+                 call("dup", "write_file", {"path": "b.txt", "content": "two"})),
+        answers("Done."),
+    ],
     # The model asks the person a question.
     "ask_human": [
         asks_for(call("call_1", "ask_human", {"question": "Which colour?"})),
         answers("Done."),
     ],
     # A final answer straight away.
+    # Stage 3. One run with every kind of event: a call that runs, a call
+    # to a tool that does not exist, a call that waits for a person (twice:
+    # the test answers yes, then no), a call the policy refuses, an empty
+    # reply, and a final answer.
+    "mixed": [
+        asks_for(call("c1", "write_file", {"path": "a.txt", "content": "one\n"}),
+                 call("c2", "no_such_tool", {}),
+                 call("c3", "run_command", {"command": "cat a.txt"})),
+        asks_for(call("c4", "run_command", {"command": "rm a.txt"}),
+                 call("c5", "read_file", {"path": "a.txt"})),
+        EMPTY,
+        answers("Done."),
+    ],
+    # A tool that prints the last line of the run's own record while it
+    # runs. The tools inherit the loop's settings, STATE_DIR included.
+    "read_record": [
+        asks_for(call("c1", "run_command",
+                      {"command": 'tail -n 1 "$STATE_DIR"/tenants/*/runs/*/record.jsonl'})),
+        answers("Done."),
+    ],
+    # A command that takes long enough for a test to interrupt the loop.
+    "slow_command": [
+        asks_for(call("c1", "run_command", {"command": "sleep 5"})),
+        answers("Done."),
+    ],
+    # A response nested so deeply that Python cannot parse it: a fault in
+    # the loop itself, which ends it with a traceback.
+    "too_deep": [raw_ok(b'{"choices": [{"message": {"role": "assistant", "content": '
+                        + b"[" * 100000 + b"]" * 100000 + b"}}]}")],
+
+    # A service that refuses the request and repeats the API key it was
+    # sent, as some do. The test sets the key to sk-secret-key.
+    "repeats_the_key": [(401, {"error": {"message": "Incorrect API key provided: sk-secret-key"}})],
+
     "answer": [
         answers("Hello."),
     ],

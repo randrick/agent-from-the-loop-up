@@ -5,19 +5,26 @@
 # Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
 #
 # A throwaway place to run loop.py. The model's tool calls run inside this
-# container, so the only files they can touch are the container's and the one
-# volume mounted at /work. The network is not restricted. The model runs
-# outside, behind an OpenAI-style API.
+# container, so the only files they can touch are the container's and the two
+# volumes mounted in it: the working directory at /work and the state
+# directory at /opt/loop-up/state, beside the loop. The network is not
+# restricted. The model runs outside, behind an OpenAI-style API.
+#
+# The image does not contain /opt/loop-up/state, on purpose. The loop keeps its
+# record there and refuses to start if the directory is missing. So it exists
+# only when a volume is mounted there, and a forgotten volume stops the loop
+# before a run whose record would vanish with the container.
 #
 # On a Linux machine, loop.py could run directly on the host. It runs in a
 # container here for two reasons:
 # - Readers can try the examples without a Linux machine.
 # - The container is still the only thing that limits what a call can do once
-#   it runs. The policy asks you before every run_command call, but a call you
-#   approve runs with the rights of whoever started the loop. Asked to "clean
+#   it runs. The policy asks you before every run_command call, but on the
+#   host a call you approve runs with your own rights. Asked to "clean
 #   up my home directory", a model could ask for rm -rf ~ by mistake, and a
 #   tired yes would run it. On the host, that deletes your files. In here, it
-#   deletes the container's.
+#   runs as a user with no special rights and deletes the container's
+#   working files.
 #
 # Reading this file
 #
@@ -50,6 +57,13 @@ RUN apt-get update \
 COPY --chmod=755 loop.py /opt/loop-up/loop.py
 COPY --chmod=755 tools /opt/loop-up/tools
 COPY --chmod=644 policy.json policy-example.json /opt/loop-up/
+# Each tenant's own policy, if it has one: tenants/<tenant>/policy.json, beside
+# the project's policy.json. To give a tenant a policy, add its file and build
+# the image again.
+COPY tenants /opt/loop-up/tenants
+# reset.sh is for your own machine, not the container. It is copied in only
+# so that the tests can check it, against a stand-in for docker.
+COPY --chmod=755 reset.sh /opt/loop-up/reset.sh
 RUN ln -s /opt/loop-up/loop.py /usr/local/bin/loop.py
 
 # The tests, so they can run in the same container as the loop (see the README).
@@ -60,6 +74,21 @@ COPY --chmod=755 tests /tests
 # Linux has no such name. On Linux, follow the README: its "docker run"
 # command passes LLM_BASE_URL, which replaces this default.
 ENV LLM_BASE_URL=http://host.docker.internal:11434/v1
+
+# The user the tools run as. The loop itself runs as root and starts every
+# tool as this user, who has no special rights. Everything copied in above
+# belongs to root, so a tool can read the loop, the tools and the policies
+# and cannot change them. The state directory, where the records are, is
+# closed to this user altogether.
+#   useradd            add a user to the image
+#   --no-create-home   make no home directory for it
+#   --home-dir /work   its home is the working directory
+# /work is made here and given to that user ("chown"). A new volume mounted
+# at /work takes over that ownership, so the tools can write there.
+RUN useradd --no-create-home --home-dir /work --shell /bin/bash tool \
+ && mkdir /work \
+ && chown tool:tool /work
+ENV TOOL_USER=tool
 
 # A container starts in /work, where the README mounts a volume, and runs
 # loop.py. Whatever follows the image name on the "docker run" line is passed
