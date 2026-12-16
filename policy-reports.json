@@ -1,0 +1,9 @@
+{
+  "rules": [
+    {"tool": "read_file",   "action": "run"},
+    {"tool": "write_file",  "action": "run"},
+    {"tool": "edit_file",   "action": "run"},
+    {"tool": "run_command", "action": "run"},
+    {"tool": "ask_human",   "action": "run"}
+  ]
+}

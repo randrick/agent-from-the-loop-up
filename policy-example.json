@@ -1,6 +1,7 @@
 {
   "rules": [
     {"tool": "read_file",   "action": "run"},
+    {"tool": "search",      "action": "run"},
     {"tool": "write_file",  "path": "src/*", "action": "ask",
      "note": "Files under src are asked about first."},
     {"tool": "edit_file",   "path": "src/*", "action": "ask"},

@@ -18,8 +18,9 @@
 # named live-check, and removes both when it ends. It needs no state volume.
 #
 # Usage:  tests/live.sh
-# Config: LLM_BASE_URL, LLM_MODEL, LLM_API_KEY and LLM_REASONING_EFFORT, the same
-#         as loop.py
+# Config: LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_REASONING_EFFORT and
+#         LLM_CONTEXT_WINDOW, the same as loop.py. LLM_CONTEXT_WINDOW must be
+#         set, as for the loop itself.
 # Exit:   0 if every check passed, 1 otherwise
 set -uo pipefail    # no -e: a failed check is counted, it does not stop the run
 
@@ -74,7 +75,7 @@ check() {
 }
 
 # test -eq compares two numbers. grep -q looks for a line that starts with
-# "+ run_command ". test -s is true for a file that is not empty.
+# "+ write_file ". test -s is true for a file that is not empty.
 check "the loop reached the LLM and exited 0" test "$rc" -eq 0
 check "the model called the write_file tool by name, and it ran" grep -q '^+ write_file ' "$tmp/err"
 check "the model gave a final answer" test -s "$tmp/out"

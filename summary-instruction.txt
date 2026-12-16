@@ -1,0 +1,13 @@
+The record of your steps so far has grown too long to keep showing you in
+full. The older steps, shown above, are about to be replaced by a summary
+that you write now. You will carry on with the task from the summary alone.
+
+Say:
+- what was asked,
+- what has been done so far: the files read or changed and the commands run,
+- what was found,
+- what is left to do.
+
+Keep every particular the remaining work will need, exactly as it appeared:
+names, paths, figures and dates. Leave out what it will not need. Be brief.
+Reply with the summary as plain text and nothing else. Do not call a tool.

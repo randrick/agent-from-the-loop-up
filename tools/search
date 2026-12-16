@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Pragmatic AI: An AI Agent From the Loop Up
+# https://github.com/randrick/agent-from-the-loop-up
+# Copyright (c) 2026 Ray Andrick
+# SPDX-License-Identifier: MIT
+# Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
+#
+# Tool: search. Find text inside files, find files by name, or both.
+#
+# The tool protocol (the same for every tool):
+#   search --schema    print this tool's description as JSON, then exit 0
+#   search < args      read {"pattern": "...", "name": "...", "path": "...",
+#                      "ignore_case": true} on standard input, print what was
+#                      found, exit 0; or print "error: ..." and exit 1
+#
+# This is grep and find, which the run_command tool could already run. It is
+# a tool of its own for two reasons. Its output is bounded, so a broad search
+# cannot fill the model's window. And it has a name the policy can see, so it
+# can run without a person reading each command.
+#
+#   a text search   one match a line:   reports/q3.txt:14:The Denver office ...
+#   a name search   one path a line:    reports/q3.txt
+#
+# At most 100 lines come back, each cut at 200 bytes, and never more than
+# the loop's allocation for one turn's results (LOOP_RESULT_BYTES). A last
+# line says how many more matches there were. A search that finds nothing
+# succeeds: it prints "No matches." and exits 0.
+#
+# It looks in two places: the working directory, and the saved output of this
+# run's earlier calls. It never writes.
+
+# New to bash? docs/READING-BASH.md explains the syntax this file uses.
+
+# -u: an unset variable is an error. pipefail: a pipeline fails if any part of
+# it fails.
+set -uo pipefail
+
+# Asked to describe itself: print the description and stop.
+if [[ ${1:-} == --schema ]]; then
+    cat <<'EOF'
+{"type": "function", "function": {
+  "name": "search",
+  "description": "Find text inside files, find files by name, or both. A text search prints one match per line as file:line:text. A name search prints one path per line. At most 100 lines come back, and a last line says how many more matches there were. It searches the working directory, or a path you give: a place inside the working directory, or the saved output of earlier calls.",
+  "parameters": {"type": "object",
+    "properties": {
+      "pattern": {"type": "string", "description": "the text to look for inside files. A plain word or phrase works as it is. It is read as an extended regular expression, the kind grep -E takes."},
+      "name": {"type": "string", "description": "a file name pattern, such as *.txt or report-*. Only files whose name matches are searched or listed."},
+      "path": {"type": "string", "description": "the directory or file to search, relative to the working directory, or the full path of the saved output directory (default: the working directory)"},
+      "ignore_case": {"type": "boolean", "description": "true to treat capital and small letters as the same (default false)"}}}}}
+EOF
+    exit 0
+fi
+
+# The arguments are read four times below, so keep them. cat with no file
+# name copies standard input. jq -r prints a field as plain text. "// empty"
+# gives nothing when the field is missing, and '// "."' gives a dot.
+args=$(cat)
+pattern=$(jq -r '.pattern // empty' <<<"$args") || {
+    echo 'error: the arguments are not valid JSON. Send one JSON object with a "pattern", a "name", or both.'
+    exit 1
+}
+name=$(jq -r '.name // empty' <<<"$args")
+path=$(jq -r '.path // "."' <<<"$args")
+nocase=$(jq -r '.ignore_case // false' <<<"$args")
+if [[ -z $pattern && -z $name ]]; then
+    echo 'error: nothing to search for. Send a "pattern" to find text, a "name" to find files, or both.'
+    exit 1
+fi
+[[ -n $path ]] || path=.
+
+# Keep to the two places this tool looks: see read_file for how this check
+# works. Here the place itself is allowed too, not only what is inside it.
+root=$(realpath -m .)
+target=$(realpath -m -- "$path")
+allowed=no
+[[ $target == "$root" || $target == "$root"/* ]] && allowed=yes
+if [[ -n ${LOOP_OUTPUT_DIR:-} ]]; then
+    saved=$(realpath -m -- "$LOOP_OUTPUT_DIR")
+    [[ $target == "$saved" || $target == "$saved"/* ]] && allowed=yes
+fi
+if [[ $allowed == no ]]; then
+    echo "error: $path is outside the working directory. Use a path inside it, or the path of the saved output directory."
+    exit 1
+fi
+if [[ ! -e $target ]]; then
+    echo "error: no such file or directory: $path. Check the path."
+    exit 1
+fi
+
+# Where find starts. Inside the working directory it is given a path that
+# starts with a dot, so what it prints is relative to the working directory.
+# ${target#"$root"/} is target with the working directory removed from its
+# front.
+if [[ $target == "$root" ]]; then
+    where=.
+elif [[ $target == "$root"/* ]]; then
+    where=./${target#"$root"/}
+else
+    where=$target
+fi
+
+# A pattern grep cannot read is the model's mistake, so say what is wrong
+# with it. grep exits with 2 for that. /dev/null is an empty file to try it
+# on. $? is the exit code of the command just run.
+if [[ -n $pattern ]]; then
+    problem=$(grep -E -e "$pattern" /dev/null 2>&1)
+    if (( $? == 2 )); then
+        echo "error: the pattern is not a valid regular expression (${problem#grep: }). To find the text exactly as written, put a backslash before each of these: . * + ? ( ) [ ] { } | ^ \$"
+        exit 1
+    fi
+fi
+
+# What find is told: files only, and with a name, only files whose name
+# matches. An array holds the options, one to a slot, so a name with a space
+# in it stays one option.
+#   -type f          ordinary files. A symbolic link is not followed.
+#   -name / -iname   the file's name matches the pattern (-iname: in any case)
+options=(-type f)
+if [[ -n $name ]]; then
+    if [[ $nocase == true ]]; then
+        options+=(-iname "$name")
+    else
+        options+=(-name "$name")
+    fi
+fi
+
+# Leave room under the loop's limit for the closing line.
+cap=${LOOP_RESULT_BYTES:-0}
+[[ $cap =~ ^[0-9]+$ ]] || cap=0
+room=0
+if (( cap > 0 )); then
+    room=$(( cap > 240 ? cap - 120 : cap / 2 ))
+fi
+
+# List the files, in name order, so the same search gives the same answer
+# every time. -print0 and sort -z end each name with a NUL character, which
+# no file name can contain.
+list_files() {
+    find "$where" "${options[@]}" -print0 2>/dev/null | sort -z
+}
+
+# One pipeline does the work:
+#   1. list the files
+#   2. with a pattern, grep reads them (xargs hands grep the list); with a
+#      name alone, the list is the answer, one name a line
+#   3. sed drops the "./" find put in front of each path
+#   4. awk prints what fits and counts the rest
+# grep's options:
+#   -I   skip files that are not text
+#   -n   print the line number
+#   -H   print the file name, even for a single file
+#   -E   the pattern is an extended regular expression
+#   -i   capital and small letters are the same
+{
+    if [[ -n $pattern ]]; then
+        grep_options=(-I -n -H -E)
+        [[ $nocase == true ]] && grep_options+=(-i)
+        # xargs -0 reads names that end with NUL. -r: run nothing if there
+        # are no names. "--" ends grep's options, so a file name that starts
+        # with "-" is not taken for one.
+        list_files | xargs -0 -r grep "${grep_options[@]}" -e "$pattern" -- 2>/dev/null
+    else
+        # tr turns each NUL into a new line.
+        list_files | tr '\0' '\n'
+    fi
+} | sed 's|^\./||' | LC_ALL=C awk -v room="$room" '
+    {
+        found++
+        line = length($0) > 200 ? substr($0, 1, 200) : $0
+        # Once one line does not fit, no later one is shown, so what is
+        # shown is always the first of what was found.
+        if (!full && shown < 100 && (room == 0 || used + length(line) + 1 <= room)) {
+            print line
+            shown++
+            used += length(line) + 1
+        } else
+            full = 1
+    }
+    END {
+        if (found == 0)
+            print "No matches."
+        else if (shown < found)
+            printf "[... %d more not shown. Narrow the search: a longer pattern, a name, or a path.]\n", found - shown
+    }'
+exit 0

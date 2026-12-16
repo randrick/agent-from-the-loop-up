@@ -40,7 +40,8 @@
 FROM debian:13-slim
 
 # python3 runs the loop, edit_file and the tests, and sends the loop's
-# requests with its own HTTP client. bash and jq run the other tools.
+# requests with its own HTTP client. bash and jq run the other tools, with
+# awk, grep and find, which the base image already has.
 # ca-certificates lets the loop reach an LLM service over HTTPS.
 # "&&" runs the next command only if the one before it worked.
 # --no-install-recommends leaves out optional extras. Removing the package
@@ -49,18 +50,25 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends bash ca-certificates jq python3 \
  && rm -rf /var/lib/apt/lists/*
 
-# The loop, its tools and its policies, side by side, as in the repo. The
-# loop finds its tools and policy.json beside it, through the link below.
+# The loop, its tools, its policies and its instruction for a summary, side
+# by side, as in the repo. The loop finds its tools and policy.json beside
+# it, through the link below, and the instruction beside policy.json.
 # --chmod=755 makes the copied files executable. "ln -s" makes
 # /usr/local/bin/loop.py a link to the real file, so loop.py can be run by
 # name from anywhere.
 COPY --chmod=755 loop.py /opt/loop-up/loop.py
 COPY --chmod=755 tools /opt/loop-up/tools
-COPY --chmod=644 policy.json policy-example.json /opt/loop-up/
+COPY --chmod=644 policy.json policy-example.json policy-reports.json summary-instruction.txt /opt/loop-up/
 # Each tenant's own policy, if it has one: tenants/<tenant>/policy.json, beside
 # the project's policy.json. To give a tenant a policy, add its file and build
 # the image again.
 COPY tenants /opt/loop-up/tenants
+# The folder of reports the README's example works on. The README copies it
+# into the working directory before the run.
+COPY examples/reports /opt/loop-up/examples/reports
+# Any user may read the reports, whatever modes the files had where the image
+# was built. X gives the directories their x and leaves the files without it.
+RUN chmod -R a+rX /opt/loop-up/examples
 # reset.sh is for your own machine, not the container. It is copied in only
 # so that the tests can check it, against a stand-in for docker.
 COPY --chmod=755 reset.sh /opt/loop-up/reset.sh
@@ -78,8 +86,9 @@ ENV LLM_BASE_URL=http://host.docker.internal:11434/v1
 # The user the tools run as. The loop itself runs as root and starts every
 # tool as this user, who has no special rights. Everything copied in above
 # belongs to root, so a tool can read the loop, the tools and the policies
-# and cannot change them. The state directory, where the records are, is
-# closed to this user altogether.
+# and cannot change them. In the state directory this user can read the
+# saved output of each run's calls. The records are closed to it, and it can
+# change nothing there.
 #   useradd            add a user to the image
 #   --no-create-home   make no home directory for it
 #   --home-dir /work   its home is the working directory

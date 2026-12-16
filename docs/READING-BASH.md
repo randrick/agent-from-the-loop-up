@@ -2,7 +2,7 @@
 
 A short guide to the bash used in this repo, for readers who are new to it. It covers what the code here uses and nothing more.
 
-The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file`, `tools/ask_human` and `tests/live.sh`.
+The bash files are `tools/run_command`, `tools/read_file`, `tools/search`, `tools/write_file`, `tools/ask_human` and `tests/live.sh`.
 
 ## Values
 
@@ -14,7 +14,10 @@ The bash files are `tools/run_command`, `tools/read_file`, `tools/write_file`, `
 | `"$@"` | All the arguments, each kept in one piece. |
 | `$?` | The exit code of the last command. 0 means it worked. Anything else means it failed. |
 | `${text//[[:space:]]/}` | The value of `text` with every space and tab removed. `//` replaces every match of the pattern with what follows the last `/`, here nothing. |
-| `$(( 2 + 3 ))` | Arithmetic. The result takes the place of the expression. |
+| `$(( 2 + 3 ))` | Arithmetic. The result takes the place of the expression. `$(( a > b ? a : b ))` gives `a` if it is the larger, else `b`. |
+| `${NAME:-0}` | The value kept under `NAME`, or `0` if it is not set or is empty. |
+| `${target#"$root"/}` | The value of `target` with the value of `root` and a slash removed from its front, if it starts with them. |
+| `options=(-type f)` | A list, called an array: several values under one name. `options+=(-name "$name")` adds to it. `"${options[@]}"` is all of its values, each kept in one piece. |
 
 ## Running programs
 
@@ -70,6 +73,8 @@ fi
 | `[[ -x path ]]` | It exists and can be run. |
 | `[[ ! ... ]]` | The test inside is false. |
 | `[[ $n -eq 0 ]]` | The two numbers are equal. |
+| `(( n > 1 ))` | The arithmetic inside is true. Names need no `$` here. `==`, `<`, `<=` and `\|\|` (or) work as in arithmetic. |
+| `[[ $n =~ ^[0-9]+$ ]]` | The text matches the pattern on the right, a regular expression. This one is: digits and nothing else. |
 | `if ! command; then` | The command failed. |
 
 ## Functions and housekeeping
@@ -98,5 +103,8 @@ These are separate programs that the scripts start.
 | `mv`, `rm`, `mkdir -p`, `chmod`, `dirname` | Move, remove, create a directory, set permissions, and give the directory part of a path. |
 | `cat` | Prints a file, or copies its input to its output. |
 | `printf` | Prints text built from a pattern. `%s` is replaced by text and `%o` by a number in octal. `\n` starts a new line. |
-| `sed`, `grep` | `sed` edits each line of text as it passes through. `grep` looks for lines that match. |
+| `sed`, `grep` | `sed` edits each line of text as it passes through. `grep` looks for lines that match. `grep -E` reads the pattern as an extended regular expression. |
+| `awk` | Reads text a line at a time and runs a small program on each line. In that program `NR` is the number of the line, `$0` is the line, `length($0)` is how long it is and `substr($0, 1, n)` is its first `n` characters. A block that starts with `END` runs after the last line. `-v name=value` hands the program a value. |
+| `find` | Lists the files under a directory. `-type f` keeps ordinary files, and `-name` keeps those whose name matches a pattern. `-print0` ends each name with a NUL character, which no file name can contain. |
+| `sort`, `xargs`, `tr` | `sort` puts lines in order. `xargs` runs a command with the names it reads added to the end. `tr` swaps one character for another. With `-z` or `-0` the first two read names that end with NUL. |
 | `test` | The same tests as `[[ ... ]]`, as a program. |

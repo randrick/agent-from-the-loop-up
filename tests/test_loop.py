@@ -76,7 +76,9 @@ if not LOOP.exists():
 TOOLS = LOOP.resolve().parent / "tools"
 POLICY = LOOP.resolve().parent / "policy.json"
 EXAMPLE_POLICY = LOOP.resolve().parent / "policy-example.json"
+REPORTS_POLICY = LOOP.resolve().parent / "policy-reports.json"
 EXAMPLE_TENANT_POLICY = LOOP.resolve().parent / "tenants" / "example" / "policy.json"
+INSTRUCTION = LOOP.resolve().parent / "summary-instruction.txt"
 RESET = LOOP.resolve().parent / "reset.sh"
 
 
@@ -110,25 +112,60 @@ def find_records(state):
 
 def rebuild_requests(events):
     """Work out, from a record alone, the body of every request the loop sent
-    to the model. This follows "Rebuilding a request" in docs/DESIGN.md."""
+    to the model. This follows "Building a request from the record" in
+    docs/DESIGN.md.
+
+    It shares no code with the loop. If it used the loop's own code for the
+    view, the test that calls it would compare that code with itself.
+    """
     first = events[0]
-    conversation = [{"role": "user", "content": first["request"]}]
+    # What the view is made from: (seq, whether it is a summary, the message).
+    kept = [(first["seq"], False, {"role": "user", "content": first["request"]})]
     bodies = []
     for e in events[1:]:
         if e["event"] == "model_request":
-            body = {"model": first["model"], "messages": list(conversation)}
-            if first["tools"]:
-                body["tools"] = first["tools"]
+            view = [(is_summary, message) for seq, is_summary, message in kept]
+            if e["purpose"] == "turn":
+                body = {"model": first["model"], "messages": [message for is_summary, message in view]}
+                if first["tools"]:
+                    body["tools"] = first["tools"]
+            else:
+                body = {"model": first["model"], "max_tokens": first["summary_tokens"],
+                        "messages": request_for_a_summary(first, view)}
             if first["reasoning_effort"] is not None:
                 body["reasoning_effort"] = first["reasoning_effort"]
             bodies.append(body)
         elif e["event"] in ("model_reply", "message_added", "tool_result") and e["message"] is not None:
-            conversation.append(e["message"])
+            kept.append((e["seq"], False, e["message"]))
+        elif e["event"] == "summary_added":
+            low, high = e["replaces"]
+            kept = ([kept[0], (e["seq"], True, e["message"])]
+                    + [k for k in kept[1:] if not k[1] and not low <= k[0] <= high])
     return bodies
 
 
+def first_bytes(text, limit):
+    """The first limit bytes of text, without half a character at the end."""
+    return text.encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")
+
+
+def nbytes(text):
+    return len(text.encode("utf-8", "replace"))
+
+
+def request_for_a_summary(first, view):
+    """The messages of a request for a summary: the person's request, the
+    steps the summary will replace, and one message with the instruction.
+    The steps are everything between the request and the newest reply that
+    asked for tools."""
+    asked = [n for n, (is_summary, m) in enumerate(view) if m.get("tool_calls")]
+    end = asked[-1] if asked else len(view)
+    return ([message for is_summary, message in view[:end]]
+            + [{"role": "user", "content": first["summary_instruction"].strip()}])
+
+
 def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None, typed_early="",
-             file_limit=None, started=None, out_to=None):
+             file_limit=None, started=None, out_to=None, instruction=True):
     """Run loop.py in the directory work against the fake playing scenario.
     The timeout turns a loop that hangs into a failed test.
 
@@ -151,10 +188,18 @@ def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None
 
     out_to, an open file, takes the loop's standard output in place of the
     pipe the test normally reads it from.
+
+    The loop looks for the instruction for a summary beside the policy file.
+    Unless instruction is False, the shipped one is copied there if none is
+    there yet, so a test with a policy of its own need not think about it.
+
+    Unless env sets LLM_CONTEXT_WINDOW, the window is 100,000 tokens, far
+    more than these tests use, so nothing is shortened by accident.
     """
     env = dict(env or {})
     scratch = Path(tempfile.mkdtemp())
     env.setdefault("TENANT", "test")
+    env.setdefault("LLM_CONTEXT_WINDOW", "100000")
     if "STATE_DIR" not in env:
         (scratch / "state").mkdir()
         env["STATE_DIR"] = str(scratch / "state")
@@ -164,14 +209,17 @@ def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None
         rules = [{"tool": n, "action": "run"} for n in sorted(names) if not n.startswith(".")]
         (scratch / "policy.json").write_text(json.dumps({"rules": rules}))
         env["POLICY_FILE"] = str(scratch / "policy.json")
+    beside_policy = Path(env["POLICY_FILE"]).parent / "summary-instruction.txt"
+    if instruction and beside_policy.parent.is_dir() and not beside_policy.exists() and os.access(beside_policy.parent, os.W_OK):
+        shutil.copy(INSTRUCTION, beside_policy)
     # With a scenario, start the fake and point the loop at it. Without one,
     # point the loop at an address where nothing is listening.
     server, url, requests = fake_llm.start(scenario) if scenario else (None, "http://127.0.0.1:1/v1", [])
     # The loop's environment: this process's, minus any settings it holds,
     # plus the ones for this test.
     full_env = {k: v for k, v in os.environ.items()
-                if k not in ("LLM_API_KEY", "LLM_REASONING_EFFORT", "TOOLS_DIR", "POLICY_FILE", "MAX_STEPS",
-                             "TENANT", "STATE_DIR", "TOOL_USER")}
+                if k not in ("LLM_API_KEY", "LLM_REASONING_EFFORT", "LLM_CONTEXT_WINDOW", "TOOLS_DIR",
+                             "POLICY_FILE", "MAX_STEPS", "TENANT", "STATE_DIR", "TOOL_USER")}
     full_env.update({"LLM_BASE_URL": url, "LLM_MODEL": "fake", **env})
     # The loop starts in a session of its own (start_new_session), which has
     # no terminal. For a test that wants one, a pseudo-terminal is made and
@@ -222,8 +270,9 @@ def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None
     r.rc, r.out, r.err, r.requests, r.work = proc.returncode, out, err, requests, Path(work)
     r.tty = "".join(shown)
     r.records = records
-    # The events of the run's record, when the state directory holds one.
-    r.record = read_record(list(records.values())[0]) if len(records) == 1 else None
+    # The events of this run's record: the newest in the state directory.
+    # Run ids sort in the order the runs started.
+    r.record = read_record(list(records.values())[-1]) if records else None
     return r
 
 
@@ -336,7 +385,7 @@ class TestNormalRun(LoopTest):
     def test_tool_list_sent(self):
         tools = self.r.requests[0]["body"]["tools"]
         self.assertEqual(sorted(t["function"]["name"] for t in tools),
-                         ["ask_human", "edit_file", "read_file", "run_command", "write_file"])
+                         ["ask_human", "edit_file", "read_file", "run_command", "search", "write_file"])
         self.assertTrue(all(t["type"] == "function" for t in tools))
 
 
@@ -362,7 +411,7 @@ class TestUnknownTool(LoopTest):
         (result,) = tool_results(r, 1)
         self.assertEqual(result["tool_call_id"], "call_00001")
         self.assertTrue(result["content"].startswith("error: there is no tool named 'python'"), result)
-        self.assertIn("edit_file, read_file, run_command, write_file", result["content"])
+        self.assertIn("edit_file, read_file, run_command, search, write_file", result["content"])
         # A refused call is shown with "!", not "+".
         self.assertIn('! python {"code": "print(1)"}  (refused)', r.err)
         self.assertNotIn("+ python", r.err)
@@ -639,7 +688,8 @@ class TestService(LoopTest):
 
 
 class TestTools(LoopTest):
-    """11. The five tools' contracts, run directly as the loop runs them."""
+    """11. The tools' contracts, run directly as the loop runs them. read_file's
+    line ranges and search have classes of their own, further down."""
 
     def test_schemas(self):
         for name in ("run_command", "read_file", "write_file", "edit_file", "ask_human"):
@@ -803,11 +853,11 @@ class TestShippedPolicy(PolicyTest):
     """12. The default policy: the file tools and ask_human run, run_command
     asks, and with no terminal there is no one to ask."""
 
-    def test_all_five_tools_offered(self):
+    def test_all_six_tools_offered(self):
         r = self.run_loop("answer", env={"POLICY_FILE": str(POLICY)})
         self.assertEqual(r.rc, 0, r.err)
         self.assertEqual(sorted(t["function"]["name"] for t in r.requests[0]["body"]["tools"]),
-                         ["ask_human", "edit_file", "read_file", "run_command", "write_file"])
+                         ["ask_human", "edit_file", "read_file", "run_command", "search", "write_file"])
 
     def test_run_command_with_no_terminal_is_refused(self):
         r = self.run_loop("normal", env={"POLICY_FILE": str(POLICY)})
@@ -922,6 +972,15 @@ class TestPathRules(PolicyTest):
         r = self.run_loop("src_write", env={"POLICY_FILE": str(EXAMPLE_POLICY)}, tty=["y"])
         self.assertIn('? write_file {"path": "src/a.py"', r.err)
         self.assertEqual((r.work / "src" / "a.py").read_text(), "a")
+
+    def test_reports_policy_runs_commands_unasked_and_offers_no_search(self):
+        # The policy the README's example uses. No one is there to ask, and
+        # the command still runs.
+        r = self.run_loop("long_output", env={"POLICY_FILE": str(REPORTS_POLICY)})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertIn('+ run_command {"command": "seq 1 3000"}', r.err)
+        offered = [t["function"]["name"] for t in r.requests[0]["body"]["tools"]]
+        self.assertEqual(sorted(offered), ["ask_human", "edit_file", "read_file", "run_command", "write_file"])
 
     def test_absolute_path_matches(self):
         r = self.run_loop("src_write", env=self.policy(
@@ -1139,7 +1198,7 @@ class TestRecord(PolicyTest):
 
     def test_first_event(self):
         first = self.r.record[0]
-        self.assertEqual(first["format"], 1)
+        self.assertEqual(first["format"], 2)
         self.assertEqual(first["tenant"], "test")
         self.assertEqual(first["request"], "Do the work")
         self.assertEqual(first["model"], "fake")
@@ -1808,7 +1867,7 @@ class TestTwoLevels(PolicyTest):
         self.assertEqual(sorted(r.record[0]), sorted([
             "seq", "time", "event", "format", "tenant", "run", "request", "model", "base_url",
             "reasoning_effort", "max_steps", "tools", "policy_file", "tenant_policy_file",
-            "tenant_rules", "policy"]))
+            "tenant_rules", "policy", "context_window", "results_share", "reply_share", "allocation", "summary_tokens", "summary_instruction", "output_dir"]))
 
     def test_broken_project_file(self):
         for text in ('{"max_steps": 5}', '{"rules": [], "max_steps": 0}', '{"rules": [], "limit": 5}'):
@@ -1836,7 +1895,7 @@ class TestTwoLevels(PolicyTest):
         asked = [e for e in r.record if e["event"] == "approval_asked"]
         started = [e for e in r.record if e["event"] == "tool_started"]
         self.assertEqual([e["rule"] for e in asked], [1])
-        self.assertEqual([e["rule"] for e in started], [4])
+        self.assertEqual([e["rule"] for e in started], [5])
         self.assertEqual(r.record[0]["max_steps"], 20)
 
     def test_shipped_example_tenant_with_a_yes(self):
@@ -2042,7 +2101,7 @@ echo ok
     def test_loop_not_root(self):
         # The loop itself started as the tool user: it cannot start a tool
         # as anyone else, so it stops.
-        env = {**os.environ, "TENANT": "test", "TOOL_USER": self.user.pw_name}
+        env = {**os.environ, "TENANT": "test", "LLM_CONTEXT_WINDOW": "100000", "TOOL_USER": self.user.pw_name}
         proc = subprocess.run([sys.executable, str(LOOP), "Do it"], cwd=self.work, env=env,
                               capture_output=True, text=True, timeout=30,
                               user=self.user.pw_uid, group=self.user.pw_gid, extra_groups=[])
@@ -2082,25 +2141,25 @@ class TestReset(unittest.TestCase):
         return sorted(os.listdir(self.volumes))
 
     def test_yes_deletes_both(self):
-        self.make("stage3", "loop-up-state", "ollama")
+        self.make("stage4", "loop-up-state", "ollama")
         r = self.reset(typed="y\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("  stage3   the model's working directory", r.stdout)
+        self.assertIn("  stage4   the model's working directory", r.stdout)
         self.assertIn("  loop-up-state   the loop's state", r.stdout)
-        self.assertIn("deleted stage3\ndeleted loop-up-state\n", r.stdout)
+        self.assertIn("deleted stage4\ndeleted loop-up-state\n", r.stdout)
         # Any other volume is left alone.
         self.assertEqual(self.left(), ["ollama"])
 
     def test_anything_else_deletes_nothing(self):
         for typed in ("n\n", "\n", "yes\n", ""):
-            self.make("stage3", "loop-up-state")
+            self.make("stage4", "loop-up-state")
             r = self.reset(typed=typed)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("Nothing was deleted.", r.stdout)
-            self.assertEqual(self.left(), ["loop-up-state", "stage3"], repr(typed))
+            self.assertEqual(self.left(), ["loop-up-state", "stage4"], repr(typed))
 
     def test_dash_y_does_not_ask(self):
-        self.make("stage3", "loop-up-state")
+        self.make("stage4", "loop-up-state")
         r = self.reset("-y")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("Delete?", r.stdout + r.stderr)
@@ -2110,7 +2169,7 @@ class TestReset(unittest.TestCase):
         self.make("loop-up-state")
         r = self.reset("-y")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("stage3", r.stdout)
+        self.assertNotIn("stage4", r.stdout)
         self.assertEqual(self.left(), [])
 
     def test_nothing_to_reset(self):
@@ -2119,20 +2178,20 @@ class TestReset(unittest.TestCase):
         self.assertEqual(r.stdout, "Nothing to reset: neither volume exists.\n")
 
     def test_volume_in_use(self):
-        self.make("stage3", "loop-up-state")
-        r = self.reset("-y", busy="stage3")
+        self.make("stage4", "loop-up-state")
+        r = self.reset("-y", busy="stage4")
         self.assertEqual(r.returncode, 1)
         self.assertIn("volume is in use", r.stderr)
         self.assertIn("not everything was deleted", r.stderr)
         # The other volume was still deleted.
-        self.assertEqual(self.left(), ["stage3"])
+        self.assertEqual(self.left(), ["stage4"])
 
     def test_unknown_argument(self):
-        self.make("stage3")
+        self.make("stage4")
         r = self.reset("--all")
         self.assertEqual(r.returncode, 2)
         self.assertIn("usage: reset.sh [-y]", r.stderr)
-        self.assertEqual(self.left(), ["stage3"])
+        self.assertEqual(self.left(), ["stage4"])
 
     def test_no_docker(self):
         # A PATH that holds bash and nothing named docker.
@@ -2143,6 +2202,1083 @@ class TestReset(unittest.TestCase):
         r = self.reset(path=str(bash_only))
         self.assertEqual(r.returncode, 1)
         self.assertIn("docker was not found", r.stderr)
+
+
+# ---------------------------------------------------------------- stage 4: the context view
+
+class ViewTest(PolicyTest):
+    """A PolicyTest with a state directory that stays, so a test can look at
+    the saved output, and a way to write a policy with the two shares."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.state, ignore_errors=True)
+
+    def env(self, window=100000, tools=("run_command",), **values):
+        """The settings for a run: a window of this many tokens, a policy
+        that lets these tools run, and these shares in it."""
+        policy = {"rules": [{"tool": t, "action": "run"} for t in tools], **values}
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(json.dumps(policy))
+        return {"POLICY_FILE": str(path), "STATE_DIR": self.state, "LLM_CONTEXT_WINDOW": str(window)}
+
+    def output(self, r):
+        """The directory of a run's saved output."""
+        return Path(r.record[0]["output_dir"])
+
+
+def turn_requests(r):
+    """The bodies of the requests for a turn, in order, and of the requests
+    for a summary. A request for a summary is the only kind with max_tokens."""
+    bodies = [q["body"] for q in r.requests]
+    return [b for b in bodies if "max_tokens" not in b], [b for b in bodies if "max_tokens" in b]
+
+
+def run_tool_with(work, name, args, env):
+    """Run one tool directly, with these additions to its environment.
+    Returns (exit code, output)."""
+    proc = subprocess.run([str(TOOLS / name)], input=json.dumps(args), cwd=work,
+                          capture_output=True, text=True, timeout=30, env={**os.environ, **env})
+    return proc.returncode, proc.stdout
+
+
+class TestWindow(LoopTest):
+    """29. The loop must be told the size of the model's window."""
+
+    def test_must_be_set(self):
+        r = self.run_loop("answer", env={"LLM_CONTEXT_WINDOW": ""})
+        self.assertEqual(r.rc, 2)
+        self.assertIn("LLM_CONTEXT_WINDOW must be set", r.err)
+        self.assertEqual(r.records, {})  # no run was started
+
+    def test_must_be_a_whole_number_greater_than_0(self):
+        for bad in ("abc", "0", "-5", "1.5", "12k", " 8000"):
+            r = self.run_loop("answer", env={"LLM_CONTEXT_WINDOW": bad})
+            self.assertEqual(r.rc, 2, bad)
+            self.assertIn("LLM_CONTEXT_WINDOW", r.err, bad)
+
+    def test_recorded_with_what_follows_from_it(self):
+        r = self.run_loop("answer", env={"LLM_CONTEXT_WINDOW": "12288"})
+        first = r.record[0]
+        self.assertEqual(first["context_window"], 12288)
+        # A quarter of it each for one turn's results and for the reply. The
+        # results' allocation is in bytes, one for each token.
+        self.assertEqual(first["allocation"], {"results_bytes": 3072, "reply": 3072})
+        # A summary gets the reply's allocation less the instruction's
+        # bytes, and no more than half of what the static part and the
+        # history share.
+        asking = {"role": "user", "content": INSTRUCTION.read_text().strip()}
+        self.assertEqual(first["summary_tokens"], min(3072 - len(json.dumps(asking).encode()), 3072))
+
+    def test_a_request_too_long_for_the_window_does_not_start(self):
+        r = self.run_loop("answer", request="x" * 9000, env={"LLM_CONTEXT_WINDOW": "4000"})
+        self.assertEqual(r.rc, 2)
+        self.assertIn("Shorten the request", r.err)
+        self.assertEqual(r.records, {})
+        self.assertEqual(r.requests, [])
+
+    def test_a_tool_is_told_the_results_allocation_and_where_saved_output_is(self):
+        r = self.run_loop("tool_environment", env={"LLM_CONTEXT_WINDOW": "12288"})
+        (result,) = tool_results(r, 1)
+        self.assertEqual(result["content"], f"exit 0\n3072\n{r.record[0]['output_dir']}")
+
+
+class TestShares(PolicyTest):
+    """30. The two shares of the window are policy: the tenant's, else the
+    project's, else the default."""
+
+    NAMES = ("results_share", "reply_share")
+
+    def write(self, **values):
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(json.dumps({"rules": [{"tool": "run_command", "action": "run"}], **values}))
+        return {"POLICY_FILE": str(path)}
+
+    def values(self, r):
+        return [r.record[0][name] for name in self.NAMES]
+
+    def test_defaults(self):
+        r = self.run_loop("answer", env=self.write())
+        self.assertEqual(self.values(r), [0.25, 0.25])
+
+    def test_shipped_policy_states_the_defaults(self):
+        shipped = json.loads(POLICY.read_text())
+        self.assertEqual([shipped[name] for name in self.NAMES], [0.25, 0.25])
+
+    def test_the_project_sets_them(self):
+        r = self.run_loop("answer", env=self.write(results_share=0.1, reply_share=0.3))
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(self.values(r), [0.1, 0.3])
+        self.assertEqual(r.record[0]["allocation"], {"results_bytes": 10000, "reply": 30000})
+
+    def test_a_summary_may_fill_half_of_what_static_and_history_share(self):
+        # 100,000 tokens: 60,000 for the reply, 30,000 for results, and
+        # 10,000 left. Half of that is under the reply's allocation.
+        r = self.run_loop("answer", env=self.write(results_share=0.3, reply_share=0.6))
+        self.assertEqual(r.record[0]["summary_tokens"], 5000)
+
+    def test_a_tenant_overrides_one_and_keeps_the_rest(self):
+        env = self.write(results_share=0.2, reply_share=0.3)
+        self.tenant_policy("test", {"results_share": 0.1})
+        r = self.run_loop("answer", env=env)
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(self.values(r), [0.1, 0.3])
+        self.assertIn("results_share 0.1", r.err)
+
+    def test_a_broken_value_stops_the_loop(self):
+        for name, bad in (("results_share", 0), ("results_share", 1), ("results_share", "half"),
+                          ("results_share", True), ("reply_share", 1.5), ("reply_share", -0.1),
+                          ("reply_share", "0.25")):
+            r = self.run_loop("answer", env=self.write(**{name: bad}))
+            self.assertEqual(r.rc, 3, (name, bad))
+            self.assertIn(name, r.err, (name, bad))
+            self.assertEqual(r.records, {}, (name, bad))
+
+    def test_a_name_that_is_not_a_part_of_a_policy_stops_the_loop(self):
+        r = self.run_loop("answer", env=self.write(history_share=0.5))
+        self.assertEqual(r.rc, 3)
+        self.assertIn("history_share", r.err)
+
+    def test_shares_that_leave_nothing_for_the_rest_stop_the_loop(self):
+        for values in ({"results_share": 0.5, "reply_share": 0.5}, {"results_share": 0.8}):
+            r = self.run_loop("answer", env=self.write(**values))
+            self.assertEqual(r.rc, 3, values)
+            self.assertIn("must add up to less than 1", r.err, values)
+            self.assertEqual(r.records, {}, values)
+
+    def test_an_instruction_too_long_for_the_window_stops_the_loop(self):
+        (Path(self.scratch) / "summary-instruction.txt").write_text("x" * 2000)
+        r = self.run_loop("answer", env={**self.write(), "LLM_CONTEXT_WINDOW": "4000"})
+        self.assertEqual(r.rc, 3)
+        self.assertIn("too long for this window", r.err)
+        self.assertEqual(r.records, {})
+
+
+class TestInstruction(PolicyTest):
+    """31. The instruction for a summary is a file beside the policy."""
+
+    def test_recorded(self):
+        r = self.run_loop("answer")
+        self.assertEqual(r.record[0]["summary_instruction"], INSTRUCTION.read_text())
+
+    def test_missing_stops_the_loop(self):
+        r = self.run_loop("answer", env=self.policy({"tool": "run_command", "action": "run"}), instruction=False)
+        self.assertEqual(r.rc, 3)
+        self.assertIn("summary-instruction.txt", r.err)
+        self.assertEqual(r.records, {})
+
+    def test_empty_stops_the_loop(self):
+        env = self.policy({"tool": "run_command", "action": "run"})
+        (Path(self.scratch) / "summary-instruction.txt").write_text("  \n")
+        r = self.run_loop("answer", env=env)
+        self.assertEqual(r.rc, 3)
+        self.assertIn("is empty", r.err)
+
+
+class TestSavedOutput(ViewTest):
+    """32. Every call's arguments and output are saved as files."""
+
+    def test_every_call_has_two_files(self):
+        r = self.run_loop("mixed", env=self.env(tools=("write_file", "run_command", "read_file")))
+        self.assertEqual(r.rc, 0, r.err)
+        ids = [e["call_id"] for e in events_of(r, "tool_result")]
+        self.assertEqual(ids, [f"call_0000{n}" for n in range(1, 6)])
+        names = sorted(os.listdir(self.output(r)))
+        self.assertEqual(names, sorted(f"{i}.{kind}" for i in ids for kind in ("args", "out")))
+
+    def test_arguments_are_saved_as_the_model_sent_them(self):
+        r = self.run_loop("mixed", env=self.env(tools=("write_file", "run_command", "read_file")))
+        sent = r.record[2]["response"]["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+        self.assertEqual((self.output(r) / "call_00001.args").read_text(), sent)
+
+    def test_arguments_the_loop_could_not_read_are_saved_too(self):
+        r = self.run_loop("bad_json", env=self.env(tools=("write_file",)))
+        self.assertEqual((self.output(r) / "call_00001.args").read_text(), '{"path": "a.txt", "content": ')
+
+    def test_output_is_saved_byte_for_byte(self):
+        r = self.run_loop("mixed", env=self.env(tools=("write_file", "run_command", "read_file")))
+        # call_00003 is "cat a.txt". The file holds what it printed, new line
+        # included, and no "exit 0" line.
+        self.assertEqual((self.output(r) / "call_00003.out").read_bytes(), b"one\n")
+
+    def test_a_call_that_did_not_run_has_its_error_saved(self):
+        r = self.run_loop("mixed", env=self.env(tools=("write_file", "run_command", "read_file")))
+        saved = (self.output(r) / "call_00002.out").read_text()
+        self.assertTrue(saved.startswith("error: there is no tool named 'no_such_tool'"), saved)
+        result = events_of(r, "tool_result")[1]
+        self.assertEqual(result["message"]["content"], saved)
+
+    def test_a_result_names_its_file_and_its_size(self):
+        r = self.run_loop("long_output", env=self.env(window=8000))
+        (result,) = events_of(r, "tool_result")
+        self.assertEqual(result["file"], "call_00001.out")
+        self.assertEqual(result["bytes"], 13893)
+        self.assertEqual((self.output(r) / result["file"]).stat().st_size, 13893)
+
+    def test_for_the_loops_own_user_when_tools_run_as_it(self):
+        r = self.run_loop("normal", env=self.env(tools=("write_file", "run_command")))
+        out = self.output(r)
+        mode = lambda p: p.stat().st_mode & 0o777  # noqa: E731
+        self.assertEqual(mode(out), 0o700)
+        self.assertEqual(mode(out / "call_00001.out"), 0o600)
+        self.assertEqual(mode(out.parent), 0o700)
+        self.assertEqual(mode(out.parent / "record.jsonl"), 0o600)
+
+    def test_a_file_that_cannot_be_written_stops_the_loop(self):
+        # No file may pass 6,000 bytes, and the command prints 13,893.
+        r = self.run_loop("long_output", env=self.env(window=8000), file_limit=6000)
+        self.assertEqual(r.rc, 5, r.err)
+        self.assertIn("a saved file could not be written", r.err)
+        # Nothing more was written: the record ends where the tool started.
+        self.assertEqual(r.record[-1]["event"], "tool_started")
+        self.assertLessEqual((self.output(r) / "call_00001.out").stat().st_size, 6000)
+
+    def test_an_unfinished_call_leaves_its_output_and_no_result(self):
+        # Ctrl-C while the tool runs. Its .out file is there, with what it had
+        # printed, and the record has no tool_result for it.
+        def interrupt(proc):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and not list(Path(self.state).glob("tenants/*/runs/*/output/*.out")):
+                time.sleep(0.05)
+            time.sleep(0.3)
+            os.killpg(proc.pid, signal.SIGINT)
+        r = self.run_loop("slow_command", env=self.env(), started=interrupt)
+        self.assertEqual(r.rc, 130, r.err)
+        self.assertEqual(events_of(r, "tool_result"), [])
+        self.assertTrue((self.output(r) / "call_00001.out").exists())
+
+
+@unittest.skipUnless(a_tool_user(), "needs root and a user named tool or nobody")
+class TestSavedOutputAndTheToolUser(LoopTest):
+    """33. With tools run as another user, a tool can read saved output and
+    can do nothing else in the state directory."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = a_tool_user()
+        os.chown(self.work, self.user.pw_uid, self.user.pw_gid)
+        self.open = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.open, ignore_errors=True)
+        os.chmod(self.open, 0o755)
+        self.state = Path(self.open) / "state"
+        self.state.mkdir(mode=0o755)
+        rules = [{"tool": n, "action": "run"} for n in ("run_command", "read_file", "search")]
+        (Path(self.open) / "policy.json").write_text(json.dumps({"rules": rules}))
+        self.env = {"TOOL_USER": self.user.pw_name, "STATE_DIR": str(self.state),
+                    "POLICY_FILE": str(Path(self.open) / "policy.json"), "LLM_CONTEXT_WINDOW": "8000"}
+
+    def test_modes(self):
+        r = self.run_loop("long_output", env=self.env)
+        self.assertEqual(r.rc, 0, r.err)
+        out = Path(r.record[0]["output_dir"])
+        mode = lambda p: p.stat().st_mode & 0o777  # noqa: E731
+        for passed_through in (self.state / "tenants", self.state / "tenants" / "test",
+                               self.state / "tenants" / "test" / "runs", out.parent):
+            self.assertEqual(mode(passed_through), 0o711, passed_through)
+        self.assertEqual(mode(out), 0o755)
+        self.assertEqual(mode(out / "call_00001.out"), 0o644)
+        self.assertEqual(mode(out / "call_00001.args"), 0o644)
+        self.assertEqual(mode(out.parent / "record.jsonl"), 0o600)
+        self.assertEqual((out / "call_00001.out").stat().st_uid, 0)
+
+    def test_a_tool_reads_saved_output_and_changes_nothing(self):
+        r = self.run_loop("attack_saved_output", env=self.env)
+        self.assertEqual(r.rc, 0, r.err)
+        said = tool_results(r, 2)[0]["content"]
+        self.assertTrue(said.startswith("exit 0\none\n"), said)   # it read the file
+        for refused in ("append=1", "rm=1", "new=1", "record=1", "list=2"):
+            self.assertIn(refused, said)
+        self.assertIn("Permission denied", said)
+        self.assertEqual((Path(r.record[0]["output_dir"]) / "call_00001.out").read_bytes(), b"one\n")
+
+    def test_the_file_tools_read_saved_output(self):
+        r = self.run_loop("reads_saved_output", env=self.env)
+        self.assertEqual(r.rc, 0, r.err)
+        read = tool_results(r, 2)[0]["content"]
+        self.assertEqual(read, "exit 0\n1500\n1501\n1502\n[lines 1500 to 1502 of 3000. More follow: "
+                               "call read_file again with start_line 1503.]")
+        found = tool_results(r, 3)[0]["content"]
+        self.assertEqual(found, f"exit 0\n{r.record[0]['output_dir']}/call_00001.out:2999:2999")
+
+    def test_a_state_directory_from_stage_3_is_opened(self):
+        # Stage 3 made these for root only.
+        runs = self.state / "tenants" / "test" / "runs"
+        runs.mkdir(parents=True)
+        for made in (self.state / "tenants", self.state / "tenants" / "test", runs):
+            made.chmod(0o700)
+        r = self.run_loop("reads_saved_output", env=self.env)
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(runs.stat().st_mode & 0o777, 0o711)
+        self.assertTrue(tool_results(r, 2)[0]["content"].startswith("exit 0\n1500\n"))
+
+    def test_a_state_directory_the_tool_user_cannot_pass_through(self):
+        self.state.chmod(0o700)
+        r = self.run_loop("answer", env=self.env)
+        self.assertEqual(r.rc, 5)
+        self.assertIn("cannot pass through the state directory", r.err)
+        self.assertEqual(r.requests, [])
+
+
+def calls_in(body):
+    """Every tool call in a request's messages, in order."""
+    return [c for m in body["messages"] for c in m.get("tool_calls") or []]
+
+
+def results_in(body):
+    """{call id: content} for every tool result in a request's messages."""
+    return {m["tool_call_id"]: m["content"] for m in body["messages"] if m.get("role") == "tool"}
+
+
+class TestResults(ViewTest):
+    """34. The results of one reply's calls share one allocation. Each is
+    shown until it is spent. The whole of each is in its file."""
+
+    WHOLE = "exit 0\n" + "\n".join(str(n) for n in range(1, 181))   # what "seq 1 180" gives: 612 bytes
+
+    def shown(self, scenario):
+        # A window of 8,000 tokens gives the results 2,000 bytes.
+        r = self.run_loop(scenario, env=self.env(window=8000))
+        self.assertEqual(r.rc, 0, r.err)
+        return r, tool_results(r, 1)[0]["content"]
+
+    def test_a_long_result_is_shown_as_its_start_and_its_end(self):
+        r, content = self.shown("long_output")
+        saved = self.output(r) / "call_00001.out"
+        self.assertTrue(content.startswith("exit 0\n1\n2\n3\n"), content[:40])
+        self.assertTrue(content.endswith("\n2999\n3000"), content[-40:])
+        self.assertIn(f"\n[... 11893 of 13893 bytes left out. The whole output: {saved} ...]\n", content)
+        self.assertLess(len(content.encode()), 2000 + 300)
+
+    def test_the_whole_result_is_in_its_file(self):
+        r, content = self.shown("long_output")
+        expected = "".join(f"{n}\n" for n in range(1, 3001)).encode()
+        self.assertEqual((self.output(r) / "call_00001.out").read_bytes(), expected)
+
+    def test_the_record_holds_the_result_as_shown(self):
+        r, content = self.shown("long_output")
+        self.assertEqual(events_of(r, "tool_result")[0]["message"]["content"], content)
+
+    def test_the_exit_line_is_always_shown(self):
+        r, content = self.shown("long_failure")
+        self.assertTrue(content.startswith("exit 3\n1\n2\n"), content[:40])
+
+    def test_a_cut_never_falls_inside_a_character(self):
+        r, content = self.shown("long_two_byte")
+        self.assertIn("bytes left out", content)
+        # A character cut in half would show as U+FFFD, the replacement mark.
+        self.assertNotIn("\ufffd", content)
+        self.assertEqual(set(content.split("\n")[1]), {"x", "\u00e9"})
+        self.assertEqual(set(content.split("\n")[-1]), {"\u00e9", "y"})
+
+    def test_a_byte_that_is_not_text_is_shown_as_a_question_mark(self):
+        r, content = self.shown("not_utf8")
+        self.assertEqual(content, "exit 0\n???")
+
+    def test_a_result_that_exactly_fills_what_is_left_is_shown_whole(self):
+        # A window of 4,896 tokens gives the results 1,224 bytes: two
+        # results of 612 bytes, to the byte.
+        r = self.run_loop("five_in_one_reply", env=self.env(window=4896))
+        results = results_in(r.requests[1]["body"])
+        self.assertEqual(results["call_00002"], self.WHOLE)
+        self.assertTrue(results["call_00003"].startswith("exit 0\n[Not shown"))
+
+    def test_a_result_within_the_allocation_is_shown_whole(self):
+        r = self.run_loop("normal", env=self.env(window=8000, tools=("write_file", "run_command")))
+        self.assertEqual(tool_results(r, 2)[0]["content"], "exit 0\n0 1 1 2 3 5 8 13 21 34")
+
+    def test_the_calls_of_one_reply_share_the_allocation(self):
+        # Five calls in one reply, 612 bytes each, and 2,000 bytes for all.
+        r = self.run_loop("five_in_one_reply", env=self.env(window=8000))
+        self.assertEqual(r.rc, 0, r.err)
+        out = self.output(r)
+        results = results_in(r.requests[1]["body"])
+        # Three fit whole, and leave 164 bytes.
+        for call_id in ("call_00001", "call_00002", "call_00003"):
+            self.assertEqual(results[call_id], self.WHOLE)
+        # The fourth gets them: 82 from its start and 82 from its end.
+        fourth = results["call_00004"]
+        self.assertIn(f"\n[... 448 of 612 bytes left out. The whole output: {out}/call_00004.out ...]\n", fourth)
+        self.assertTrue(fourth.startswith("exit 0\n1\n2\n"))
+        self.assertTrue(fourth.endswith("\n180"))
+        # Nothing is left for the fifth. The model is told where it is.
+        self.assertEqual(results["call_00005"],
+                         "exit 0\n[Not shown: this turn's results have used their allocation. "
+                         f"The whole output, 612 bytes: {out}/call_00005.out]")
+
+    def test_every_call_ran_and_every_output_is_saved_whole(self):
+        r = self.run_loop("five_in_one_reply", env=self.env(window=8000))
+        self.assertEqual(len(events_of(r, "tool_started")), 6)
+        for n in range(1, 6):
+            self.assertEqual((self.output(r) / f"call_0000{n}.out").stat().st_size, 612)
+        self.assertEqual([e["bytes"] for e in events_of(r, "tool_result")], [612] * 5 + [6])
+
+    def test_the_next_turn_starts_with_the_whole_allocation(self):
+        r = self.run_loop("five_in_one_reply", env=self.env(window=8000))
+        self.assertEqual(results_in(r.requests[2]["body"])["call_00006"], "exit 0\nshort")
+
+    def test_one_reply_with_many_calls_does_not_end_the_run(self):
+        # One short call, then eight long ones in one reply. The service
+        # counts four bytes to a token.
+        r = self.run_loop("many_at_once", env=self.env(window=8000))
+        self.assertEqual((r.rc, r.out), (0, "Done.\n"), r.err)
+        self.assertEqual(events_of(r, "summary_added"), [])
+        shown = sum(len(content.encode()) for content in results_in(r.requests[2]["body"]).values())
+        # Nine results: 2,000 bytes of output at most, an exit line and at
+        # most one line of the loop's for each.
+        self.assertLess(shown, 2000 + 9 * 250)
+
+    def test_the_loops_own_message_is_shown_when_the_allocation_is_spent(self):
+        r = self.run_loop("spent_then_unknown", env=self.env(window=8000))
+        self.assertEqual(r.rc, 0, r.err)
+        results = results_in(r.requests[1]["body"])
+        self.assertIn("bytes left out", results["call_00001"])
+        self.assertNotIn("Not shown", results["call_00002"])
+        self.assertIn("python", results["call_00002"])
+
+    def test_the_loops_own_message_takes_nothing_from_the_allocation(self):
+        # A tool that does not exist, then 612 bytes, 612 bytes and 612
+        # more: 1,836 of the 2,000 bytes. All three are whole only if the
+        # loop's message about the first call took none.
+        r = self.run_loop("unknown_then_three", env=self.env(window=8000))
+        results = results_in(r.requests[1]["body"])
+        for call_id in ("call_00002", "call_00003", "call_00004"):
+            self.assertEqual(results[call_id], self.WHOLE)
+
+    def test_a_long_tool_name_is_not_repeated_back_whole(self):
+        r = self.run_loop("long_tool_name", env=self.env(window=8000))
+        self.assertLess(len(results_in(r.requests[1]["body"])["call_00001"]), 400)
+
+
+class TestSummary(ViewTest):
+    """36. When the history has outgrown its allocation, the model
+    summarizes the steps so far, and the summary is shown in their place."""
+
+    def settings(self, window=5000, **more):
+        # A window of 5,000 tokens: the reply has 1,250 and one turn's
+        # results 1,250 bytes. The static part and the history share the
+        # other 2,500. With no token counts from the service the loop sizes
+        # both by their bytes.
+        return self.env(window=window, **more)
+
+    def run_long(self, scenario="long_run", **more):
+        r = self.run_loop(scenario, env=self.settings(**more))
+        return r, *turn_requests(r)
+
+    def test_a_long_run_finishes(self):
+        r, turns, summaries = self.run_long()
+        self.assertEqual((r.rc, r.out), (0, "Done.\n"), r.err)
+        self.assertGreaterEqual(len(summaries), 2)
+        self.assertEqual(len(events_of(r, "summary_added")), len(summaries))
+
+    def test_no_request_is_over_the_limit(self):
+        r, turns, summaries = self.run_long()
+        for body in turns:
+            # The input, with the exit line and one line of the loop's for
+            # the results.
+            self.assertLessEqual(len(json.dumps(body)), 3750 + 250)
+        for body in summaries:
+            self.assertLessEqual(len(json.dumps(body)) + r.record[0]["summary_tokens"], 5000)
+
+    def test_the_summary_takes_the_place_of_the_older_steps(self):
+        r, turns, summaries = self.run_long()
+        added = events_of(r, "summary_added")[0]
+        # The first request for a turn after the first summary.
+        after = next(b for b in turns if added["message"] in b["messages"])
+        self.assertEqual(after["messages"][0], {"role": "user", "content": "Do it"})
+        self.assertEqual(after["messages"][1], added["message"])
+        # Then the newest turn, as it was, and nothing older.
+        self.assertEqual([m["role"] for m in after["messages"][2:]], ["assistant", "tool"])
+        newest = f"call_{int(added['calls'][1][5:]) + 1:05d}"
+        self.assertEqual([c["id"] for c in calls_in(after)], [newest])
+        self.assertEqual(results_in(after)[newest], TestResults.WHOLE)
+
+    def test_what_the_summary_says_of_itself(self):
+        r, turns, summaries = self.run_long()
+        added = events_of(r, "summary_added")[0]
+        first, last = added["calls"]
+        self.assertEqual(first, "call_00001")
+        self.assertEqual(added["message"]["role"], "user")
+        self.assertEqual(added["message"]["content"],
+                         f"[Summary of the earlier steps of this run, call_00001 to {last}. Those steps are no "
+                         f"longer shown. Each call's arguments and output are saved under {self.output(r)}]\n"
+                         f"SUMMARY ONE")
+        # The events it stands for: from the first reply to the last result
+        # among the replaced calls.
+        low, high = added["replaces"]
+        replaced = [e for e in r.record if low <= e["seq"] <= high]
+        self.assertEqual(replaced[0]["event"], "model_reply")
+        self.assertEqual((replaced[-1]["event"], replaced[-1]["call_id"]), ("tool_result", last))
+
+    def test_the_request_for_a_summary(self):
+        r, turns, summaries = self.run_long()
+        body = summaries[0]
+        self.assertNotIn("tools", body)                 # no tools offered
+        # The reply's allocation less the instruction's bytes.
+        self.assertEqual(body["max_tokens"], r.record[0]["summary_tokens"])
+        self.assertEqual(body["max_tokens"], 1250 - len(json.dumps(body["messages"][-1])))
+        messages = body["messages"]
+        # The person's request, the older steps, then the instruction.
+        self.assertEqual(messages[0], {"role": "user", "content": "Do it"})
+        self.assertEqual(messages[-1], {"role": "user", "content": INSTRUCTION.read_text().strip()})
+        newest = int(events_of(r, "summary_added")[0]["calls"][1][5:])
+        self.assertEqual([c["id"] for c in calls_in(body)], [f"call_{n:05d}" for n in range(1, newest + 1)])
+        # The steps are shown as the model saw them.
+        self.assertTrue(all(content == TestResults.WHOLE for content in results_in(body).values()))
+        # The newest turn is not in it. It stays in the view.
+        self.assertNotIn(f"call_{newest + 1:05d}", json.dumps(body))
+
+    def test_it_is_recorded_as_a_call_to_the_model(self):
+        r, turns, summaries = self.run_long()
+        asked = events_of(r, "model_request")
+        self.assertEqual([e["step"] for e in asked], list(range(1, len(asked) + 1)))
+        self.assertEqual(len([e for e in asked if e["purpose"] == "summary"]), len(summaries))
+        replies = [e for e in events_of(r, "model_reply") if e["purpose"] == "summary"]
+        self.assertEqual(len(replies), len(summaries))
+        # A summary's reply is not a message of the conversation.
+        self.assertTrue(all(e["message"] is None for e in replies))
+        # The order: the request, its reply, then the summary.
+        at = kinds(r).index("summary_added")
+        self.assertEqual(kinds(r)[at - 2:at], ["model_request", "model_reply"])
+
+    def test_a_later_summary_replaces_the_earlier_one(self):
+        r, turns, summaries = self.run_long()
+        # The request for the second summary shows the first, as the view does.
+        first_added = events_of(r, "summary_added")[0]
+        self.assertEqual(summaries[1]["messages"][1], first_added["message"])
+        # After it the view holds one summary, the second.
+        added = events_of(r, "summary_added")[1]
+        after = next(b for b in turns if added["message"] in b["messages"])
+        self.assertEqual(json.dumps(after).count("[Summary of the earlier steps"), 1)
+        self.assertNotIn("SUMMARY ONE", json.dumps(after))
+        self.assertEqual(added["calls"][0], "call_00001")
+
+    def test_it_is_said_on_standard_error(self):
+        r, turns, summaries = self.run_long()
+        last = events_of(r, "summary_added")[0]["calls"][1]
+        self.assertIn(f"loop.py: summary: the steps up to {last} are now shown as a summary", r.err)
+
+    def test_a_summary_counts_toward_the_step_limit(self):
+        r, turns, summaries = self.run_long()
+        first_summary = next(e["step"] for e in events_of(r, "model_request") if e["purpose"] == "summary")
+        # Allow one call fewer than the summary needs. The run ends there.
+        r = self.run_loop("long_run", env={**self.settings(), "MAX_STEPS": str(first_summary - 1)})
+        self.assertEqual(r.rc, 4, r.err)
+        self.assertEqual(len(r.requests), first_summary - 1)
+        self.assertEqual(r.record[-1]["reason"], "step limit")
+
+    def test_a_summary_that_fails_twice_ends_the_run(self):
+        r, turns, summaries = self.run_long("summary_empty_twice")
+        self.assertEqual(r.rc, 6, r.err)
+        self.assertEqual(len(summaries), 2)
+        self.assertEqual(r.record[-1]["reason"], "summary failed")
+        self.assertEqual(events_of(r, "summary_added"), [])
+        self.assertEqual(r.out, "")
+
+    def test_a_summary_cut_off_gets_one_more_try(self):
+        r, turns, summaries = self.run_long("summary_bad_then_good")
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertTrue(events_of(r, "summary_added")[0]["message"]["content"].endswith("\nSUMMARY ONE"))
+        # The cut-off text was not used.
+        self.assertNotIn("SUMM\n", json.dumps(turns))
+
+    def test_a_summary_that_carries_a_tool_call_is_not_used(self):
+        r, turns, summaries = self.run_long("summary_with_call_twice")
+        self.assertEqual(r.rc, 6, r.err)
+        self.assertEqual(r.record[-1]["reason"], "summary failed")
+        self.assertFalse((r.work / "ran-from-summary").exists())
+
+    def test_nothing_to_summarize_ends_the_run(self):
+        # The first reply carries a text longer than the history's
+        # allocation, and there is nothing older than it.
+        r = self.run_loop("big_reply_at_once", env=self.settings())
+        self.assertEqual(r.rc, 6, r.err)
+        self.assertEqual(r.record[-1]["reason"], "view too large")
+        self.assertIn("no older steps to summarize", r.err)
+        self.assertEqual(len(r.requests), 1)   # no request was sent that could not fit
+
+    def test_a_view_still_too_large_after_a_summary_ends_the_run(self):
+        # A short turn, then a reply with a very long text. The summary
+        # replaces the short turn. The long reply stays, and does not fit.
+        r = self.run_loop("long_text_after_short", env=self.settings())
+        self.assertEqual(r.rc, 6, r.err)
+        self.assertEqual(r.record[-1]["reason"], "view too large")
+        self.assertIn("after a summary the history still holds", r.err)
+        self.assertEqual(len(events_of(r, "summary_added")), 1)
+        # Two turns and the summary were sent. The request that could not
+        # fit was not.
+        self.assertEqual(len(r.requests), 3)
+
+    def test_a_record_that_cannot_be_read_back_ends_the_run(self):
+        r = self.run_loop("deletes_record", env=self.env())
+        self.assertEqual(r.rc, 5, r.err)
+        self.assertIn("record", r.err)
+        self.assertEqual(len(r.requests), 1)
+
+    def test_every_request_can_be_rebuilt(self):
+        for scenario in ("long_run", "summary_bad_then_good", "summary_empty_twice"):
+            r = self.run_loop(scenario, env=self.settings())
+            self.assertEqual(rebuild_requests(r.record), [q["body"] for q in r.requests], scenario)
+
+
+class TestSizes(ViewTest):
+    """37. The loop takes the size of the static part and of the history
+    from the service's counts. With no counts it goes by bytes. The
+    history's allocation is what the other parts leave of the window."""
+
+    def test_the_first_request_is_the_static_part(self):
+        r = self.run_loop("normal", env=self.env(tools=("write_file", "run_command")))
+        first = events_of(r, "model_request")[0]
+        self.assertEqual(first["bytes"], len(json.dumps(r.requests[0]["body"])))
+        self.assertEqual((first["static"], first["history"]), (first["bytes"], 0))
+        self.assertEqual(first["purpose"], "turn")
+
+    def test_every_request_records_its_size(self):
+        r = self.run_loop("normal", env=self.env(tools=("write_file", "run_command")))
+        for asked, sent in zip(events_of(r, "model_request"), r.requests):
+            self.assertEqual(asked["bytes"], len(json.dumps(sent["body"])))
+
+    def test_with_no_counts_the_history_is_its_bytes_without_the_newest_results(self):
+        r = self.run_loop("long_run", env=self.env(window=100000))
+        second, third = r.requests[1]["body"]["messages"], r.requests[2]["body"]["messages"]
+        asked = events_of(r, "model_request")
+        # The second request: the request, a reply, its result. The reply is
+        # the history. The result has its own allocation.
+        self.assertEqual(asked[1]["history"], len(json.dumps(second[1])))
+        # The third: that result is now history too, with the next reply.
+        self.assertEqual(asked[2]["history"], sum(len(json.dumps(m)) for m in third[1:4]))
+
+    def test_with_counts_the_static_part_is_the_first_requests_count(self):
+        # The service counts four bytes to a token.
+        r = self.run_loop("long_run_measured", env=self.env(window=5000))
+        self.assertEqual(r.rc, 0, r.err)
+        first = events_of(r, "model_reply")[0]["response"]["usage"]["prompt_tokens"]
+        self.assertEqual({e["static"] for e in events_of(r, "model_request")[1:] if e["purpose"] == "turn"}, {first})
+
+    def test_the_historys_allocation_is_what_the_other_parts_leave(self):
+        r = self.run_loop("long_run_measured", env=self.env(window=5000))
+        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "turn"]
+        # The first request has no results waiting, so their allocation is
+        # the history's too.
+        self.assertEqual(asked[0]["allocation"], 5000 - 1250 - asked[0]["static"])
+        for request in asked[1:]:
+            self.assertEqual(request["allocation"], 5000 - 1250 - 1250 - request["static"])
+
+    def test_with_counts_the_history_is_the_last_request_and_its_reply_less_the_static_part(self):
+        r = self.run_loop("long_run_measured", env=self.env(window=5000))
+        events = [e for e in r.record if e["event"] in ("model_request", "model_reply", "summary_added")]
+        checked = 0
+        for before, reply, asked in zip(events, events[1:], events[2:]):
+            if [e["event"] for e in (before, reply, asked)] != ["model_request", "model_reply", "model_request"]:
+                continue
+            if "turn" != before["purpose"] or "turn" != asked["purpose"]:
+                continue
+            usage = reply["response"]["usage"]
+            self.assertEqual(asked["history"], usage["prompt_tokens"] + usage["completion_tokens"] - asked["static"])
+            checked += 1
+        self.assertGreater(checked, 10)
+
+    def test_after_a_summary_the_history_is_the_summary_and_the_newest_reply(self):
+        r = self.run_loop("long_run_measured", env=self.env(window=5000))
+        at = kinds(r).index("summary_added")
+        added, asked = r.record[at], r.record[at + 1]
+        self.assertEqual(asked["event"], "model_request")
+        summary_reply = r.record[at - 1]["response"]["usage"]["completion_tokens"]
+        newest_reply = [e for e in r.record[:at] if e["event"] == "model_reply" and e["purpose"] == "turn"][-1]
+        own_line = len(added["message"]["content"].split("\n", 1)[0]) + 1
+        self.assertEqual(asked["history"],
+                         summary_reply + own_line + newest_reply["response"]["usage"]["completion_tokens"])
+
+    def test_no_request_is_sent_with_the_history_over_its_allocation(self):
+        r = self.run_loop("long_run_measured", env=self.env(window=5000))
+        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "turn"]
+        replies = [e for e in events_of(r, "model_reply") if e["purpose"] == "turn"]
+        self.assertTrue(events_of(r, "summary_added"))
+        for request, reply in zip(asked, replies):
+            self.assertLessEqual(request["history"], request["allocation"])
+            # The input's parts cover what the service then counted.
+            self.assertGreaterEqual(request["static"] + request["history"] + 1250,
+                                    reply["response"]["usage"]["prompt_tokens"])
+
+    def test_the_figures_hold_at_a_token_a_byte(self):
+        # The service counts one byte to a token, the most there can be.
+        # The loop's figures for a request must still cover the service's
+        # count of it, for turns and for summaries.
+        r = self.run_loop("long_run_dense", env=self.env(window=5000))
+        self.assertEqual(r.rc, 0, r.err)
+        asked, replies = events_of(r, "model_request"), events_of(r, "model_reply")
+        self.assertEqual(len(asked), len(replies))
+        self.assertGreaterEqual(len([e for e in asked if e["purpose"] == "summary"]), 2)
+        for request, reply in zip(asked, replies):
+            truth = reply["response"]["usage"]["prompt_tokens"]
+            if request["purpose"] == "summary":
+                self.assertGreaterEqual(request["estimate"], truth, request["step"])
+            else:
+                self.assertGreaterEqual(request["static"] + request["history"] + 1250, truth, request["step"])
+
+    def test_a_summarys_request_is_sized_from_the_last_request_and_the_instruction(self):
+        r = self.run_loop("long_run_measured", env=self.env(window=5000))
+        at = [n for n, e in enumerate(r.record) if e["event"] == "model_request" and e["purpose"] == "summary"][0]
+        last_turn = [e for e in r.record[:at] if e["event"] == "model_reply" and e["purpose"] == "turn"][-1]
+        asking = {"role": "user", "content": r.record[0]["summary_instruction"].strip()}
+        self.assertEqual(r.record[at]["estimate"],
+                         last_turn["response"]["usage"]["prompt_tokens"] + len(json.dumps(asking)))
+
+    def test_summaries_on_turns_one_after_another_leave_one_summary_in_the_view(self):
+        # At a token a byte a summary is needed on nearly every turn.
+        r = self.run_loop("long_run_dense", env=self.env(window=5000))
+        self.assertGreater(len(events_of(r, "summary_added")), 4)
+        for q in r.requests:
+            marked = [m for m in q["body"]["messages"]
+                      if str(m.get("content")).startswith("[Summary of the earlier steps")]
+            self.assertLessEqual(len(marked), 1)
+
+    def test_with_counts_a_summary_comes_later(self):
+        by_bytes = self.run_loop("long_run", env=self.env(window=5000))
+        counted = self.run_loop("long_run_measured", env=self.env(window=5000))
+        last_replaced = lambda r: int(events_of(r, "summary_added")[0]["calls"][1][5:])  # noqa: E731
+        self.assertGreater(last_replaced(counted), 2 * last_replaced(by_bytes))
+
+    def test_a_reply_that_was_not_kept_does_not_shrink_the_historys_allocation(self):
+        # A turn with a long result, then a reply cut off at the output
+        # limit. No results are waiting after it: the last ones are already
+        # in the history's figure, so the results' allocation is free.
+        r = self.run_loop("cut_off_after_results", env=self.env(window=5000))
+        self.assertEqual((r.rc, r.out), (0, "Done.\n"), r.err)
+        asked = events_of(r, "model_request")
+        self.assertEqual(asked[2]["allocation"], 5000 - 1250 - asked[2]["static"])
+        self.assertEqual(events_of(r, "summary_added"), [])
+        # The history: the cut-off reply's request, less the static part,
+        # plus the loop's note at its bytes. The reply itself was not kept.
+        usage = events_of(r, "model_reply")[1]["response"]["usage"]
+        note = events_of(r, "message_added")[0]["message"]
+        self.assertEqual(asked[2]["history"],
+                         usage["prompt_tokens"] - asked[2]["static"] + len(json.dumps(note)))
+
+    def test_after_a_summary_that_follows_a_note_the_newest_results_are_in_the_history(self):
+        # The third reply is cut off, and the service counted its request at
+        # 4,000 tokens, so the history is over its allocation. The summary
+        # replaces the first turn. The second turn stays: its reply, its
+        # result and the loop's note. No results are waiting, so that result
+        # is counted in the history, at its bytes.
+        r = self.run_loop("cut_off_then_summary", env=self.env(window=5000))
+        self.assertEqual((r.rc, r.out), (0, "Done.\n"), r.err)
+        added = events_of(r, "summary_added")[0]
+        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "turn"][-1]
+        own_line = len(added["message"]["content"].split("\n", 1)[0]) + 1
+        note = len(json.dumps(events_of(r, "message_added")[0]["message"]))
+        result = len(json.dumps(events_of(r, "tool_result")[1]["message"]))
+        self.assertEqual(asked["history"], 20 + own_line + 60 + note + result)
+        self.assertEqual(asked["allocation"], 5000 - 1250 - 200)
+
+    def test_a_summary_with_no_counts_is_said_once(self):
+        r = self.run_loop("summary_no_count", env=self.env(window=5000))
+        self.assertTrue(events_of(r, "summary_added"), r.err)
+        self.assertEqual(r.err.count("the service reported no token count"), 1)
+
+    def test_an_allocation_is_never_shown_below_zero(self):
+        # At a token a byte the request and one tool's description hold more
+        # tokens than a 1,000-token window has left for the history. What is
+        # left is 0, and the run ends saying so.
+        (Path(self.scratch) / "summary-instruction.txt").write_text("Summarize.")
+        r = self.run_loop("long_run_dense", env=self.env(window=1000, reply_share=0.3, results_share=0.3))
+        self.assertEqual(r.rc, 6, r.err)
+        self.assertIn("its allocation is 0, and there are no older steps to summarize", r.err)
+        self.assertEqual(len(r.requests), 1)
+
+    def test_a_static_part_that_leaves_the_history_nothing_ends_the_run(self):
+        # At a token a byte the request and one tool's description take
+        # most of what a 2,000-token window has left, and the history has
+        # too little to hold even a summary and one reply.
+        (Path(self.scratch) / "summary-instruction.txt").write_text("Summarize.")
+        r = self.run_loop("long_run_dense", env=self.env(window=2000, reply_share=0.3, results_share=0.3))
+        self.assertEqual(r.rc, 6, r.err)
+        self.assertEqual(r.record[-1]["reason"], "view too large")
+        self.assertIn("history still holds", r.err)
+        self.assertIn("and its allocation is", r.err)
+
+    def test_measured_runs_can_be_rebuilt(self):
+        r = self.run_loop("long_run_measured", env=self.env(window=5000))
+        self.assertTrue(events_of(r, "summary_added"))
+        self.assertEqual(rebuild_requests(r.record), [q["body"] for q in r.requests])
+
+    def test_a_service_with_no_counts_is_said_once(self):
+        r = self.run_loop("no_counts", env=self.env())
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(r.err.count("the service reported no token count"), 1)
+
+
+class TestCutOffReply(LoopTest):
+    """39. A reply cut off at the model's output limit is never used."""
+
+    NOTE = "Your reply was cut off because it reached the output limit."
+
+    def test_it_is_not_the_answer(self):
+        r = self.run_loop("cut_off_once")
+        self.assertEqual((r.rc, r.out), (0, "The answer is four.\n"), r.err)
+
+    def test_the_model_is_told_and_asked_again(self):
+        r = self.run_loop("cut_off_once")
+        second = r.requests[1]["body"]["messages"]
+        self.assertEqual(len(second), 2)
+        self.assertTrue(second[1]["content"].startswith(self.NOTE), second[1])
+        # The cut-off reply itself is not shown again.
+        self.assertNotIn("The answer is fo", json.dumps(second))
+
+    def test_it_is_in_the_record(self):
+        r = self.run_loop("cut_off_once")
+        first = events_of(r, "model_reply")[0]
+        self.assertIsNone(first["message"])
+        self.assertEqual(first["response"]["choices"][0]["message"]["content"], "The answer is fo")
+        self.assertTrue(events_of(r, "message_added")[0]["message"]["content"].startswith(self.NOTE))
+        self.assertIn("was cut off at its output limit and was not used", r.err)
+
+    def test_two_in_a_row_end_the_run(self):
+        r = self.run_loop("cut_off_twice")
+        self.assertEqual((r.rc, r.out), (1, ""), r.err)
+        self.assertEqual(r.record[-1]["reason"], "two cut-off replies")
+        self.assertEqual(len(r.requests), 2)
+
+    def test_its_calls_do_not_run(self):
+        r = self.run_loop("cut_off_call")
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertFalse((r.work / "ran-from-cut-off").exists())
+        self.assertTrue((r.work / "ran-whole").exists())
+        # The call that did run is the run's first: the cut-off one was
+        # never numbered.
+        self.assertEqual([e["call_id"] for e in events_of(r, "tool_started")], ["call_00001"])
+
+    def test_cut_off_and_empty_share_one_count(self):
+        r = self.run_loop("cut_off_then_empty")
+        self.assertEqual(r.rc, 1, r.err)
+        self.assertEqual(r.record[-1]["reason"], "two empty replies")
+
+    def test_cut_off_with_no_text_counts_as_cut_off(self):
+        r = self.run_loop("cut_off_no_text")
+        self.assertEqual((r.rc, r.out), (0, "Hello.\n"), r.err)
+        self.assertTrue(r.requests[1]["body"]["messages"][1]["content"].startswith(self.NOTE))
+
+    def test_can_be_rebuilt(self):
+        for scenario in ("cut_off_once", "cut_off_call", "cut_off_twice"):
+            r = self.run_loop(scenario)
+            self.assertEqual(rebuild_requests(r.record), [q["body"] for q in r.requests], scenario)
+
+
+class TestReadFileInPieces(LoopTest):
+    """40. read_file returns a run of a file's lines, and stays under the
+    loop's limit by returning whole lines and saying which."""
+
+    def setUp(self):
+        super().setUp()
+        self.lines = [f"line {n} " + "x" * 30 for n in range(1, 101)]
+        (Path(self.work) / "long.txt").write_text("\n".join(self.lines) + "\n")
+
+    def read(self, env=None, **args):
+        return run_tool_with(self.work, "read_file", {"path": "long.txt", **args}, env or {})
+
+    def test_the_whole_file_as_before(self):
+        rc, out = self.read()
+        self.assertEqual((rc, out), (0, "\n".join(self.lines) + "\n"))
+
+    def test_a_run_of_lines(self):
+        rc, out = self.read(start_line=3, line_count=2)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, f"{self.lines[2]}\n{self.lines[3]}\n"
+                              "[lines 3 to 4 of 100. More follow: call read_file again with start_line 5.]\n")
+
+    def test_to_the_end_of_the_file(self):
+        rc, out = self.read(start_line=99)
+        self.assertEqual(out, f"{self.lines[98]}\n{self.lines[99]}\n[lines 99 to 100 of 100, the end of the file.]\n")
+
+    def test_a_count_that_reaches_the_end_from_the_start_adds_nothing(self):
+        rc, out = self.read(line_count=500)
+        self.assertEqual((rc, out), (0, "\n".join(self.lines) + "\n"))
+
+    def test_under_the_cap_it_returns_whole_lines_and_says_which(self):
+        rc, out = self.read(env={"LOOP_RESULT_BYTES": "400"})
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(out.encode()), 400)
+        body, closing = out.rstrip("\n").rsplit("\n", 1)
+        shown = body.split("\n")
+        self.assertEqual(shown, self.lines[:len(shown)])    # whole lines, from the first
+        self.assertEqual(closing, f"[lines 1 to {len(shown)} of 100. More follow: call read_file again "
+                                  f"with start_line {len(shown) + 1}.]")
+
+    def test_the_pieces_make_the_whole_file(self):
+        got, start = [], 1
+        while True:
+            rc, out = self.read(env={"LOOP_RESULT_BYTES": "700"}, start_line=start)
+            self.assertEqual(rc, 0, out)
+            body, closing = out.rstrip("\n").rsplit("\n", 1)
+            got += body.split("\n")
+            if "the end of the file" in closing:
+                break
+            start = int(closing.split("start_line ")[1].rstrip(".]"))
+        self.assertEqual(got, self.lines)
+
+    def test_a_line_past_the_end(self):
+        rc, out = self.read(start_line=101)
+        self.assertEqual((rc, out), (1, "error: long.txt has 100 lines, so there is no line 101.\n"))
+
+    def test_bad_numbers(self):
+        for args in ({"start_line": 0}, {"line_count": 0}, {"start_line": -3}, {"start_line": "two"}):
+            rc, out = self.read(**args)
+            self.assertEqual(rc, 1, args)
+            self.assertIn("must be a whole number, 1 or more", out, args)
+
+    def test_one_line_longer_than_a_result(self):
+        (Path(self.work) / "wide.txt").write_text("y" * 5000 + "\nnext\n")
+        rc, out = run_tool_with(self.work, "read_file", {"path": "wide.txt"}, {"LOOP_RESULT_BYTES": "600"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "y" * 480 + "\n[line 1 of 2 is longer than one result can show. "
+                                          "Its first 480 bytes are above. The next line is start_line 2.]\n")
+
+    def test_an_empty_file_read_by_lines_is_empty(self):
+        (Path(self.work) / "empty.txt").write_text("")
+        rc, out = run_tool_with(self.work, "read_file", {"path": "empty.txt", "line_count": 5}, {})
+        self.assertEqual((rc, out), (0, ""))
+
+    def test_what_search_shows_is_the_first_of_what_it_found(self):
+        # Two long matches and a short one after them. The second does not
+        # fit, so the third is not shown either.
+        for name, text in (("a.txt", "match " + "a" * 150), ("b.txt", "match " + "b" * 150), ("c.txt", "match c")):
+            (Path(self.work) / name).write_text(text + "\n")
+        rc, out = run_tool_with(self.work, "search", {"pattern": "match"}, {"LOOP_RESULT_BYTES": "400"})
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("a.txt:1:match"))
+        self.assertTrue(lines[-1].startswith("[... "), out)
+        self.assertNotIn("c.txt", out)
+
+    def test_saved_output_can_be_read_when_the_loop_says_where_it_is(self):
+        saved = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, saved, ignore_errors=True)
+        (Path(saved) / "call_00001.out").write_text("saved\n")
+        path = str(Path(saved) / "call_00001.out")
+        self.assertEqual(run_tool_with(self.work, "read_file", {"path": path}, {"LOOP_OUTPUT_DIR": saved}),
+                         (0, "saved\n"))
+        # Without that, it is a path outside the working directory.
+        rc, out = run_tool_with(self.work, "read_file", {"path": path}, {"LOOP_OUTPUT_DIR": ""})
+        self.assertEqual(rc, 1)
+        self.assertIn("outside the working directory", out)
+
+    def test_description(self):
+        proc = subprocess.run([str(TOOLS / "read_file"), "--schema"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        parameters = json.loads(proc.stdout)["function"]["parameters"]
+        self.assertEqual(sorted(parameters["properties"]), ["line_count", "path", "start_line"])
+        self.assertEqual(parameters["required"], ["path"])
+
+
+class TestSearch(LoopTest):
+    """41. search finds text in files and files by name, and its output is
+    bounded."""
+
+    def setUp(self):
+        super().setUp()
+        work = Path(self.work)
+        (work / "sub").mkdir()
+        (work / "a.txt").write_text("alpha\nThe Denver office\n")
+        (work / "sub" / "b.txt").write_text("the denver team\n")
+        (work / "sub" / "c.md").write_text("Denver\n")
+        (work / "data.bin").write_bytes(b"\x00\x01Denver\x00\n")
+
+    def search(self, env=None, **args):
+        rc, out = run_tool_with(self.work, "search", args, env or {})
+        return rc, out.rstrip("\n").split("\n")
+
+    def test_text_in_files(self):
+        self.assertEqual(self.search(pattern="Denver"), (0, ["a.txt:2:The Denver office", "sub/c.md:1:Denver"]))
+
+    def test_any_case(self):
+        rc, found = self.search(pattern="denver", ignore_case=True)
+        self.assertEqual(found, ["a.txt:2:The Denver office", "sub/b.txt:1:the denver team", "sub/c.md:1:Denver"])
+
+    def test_files_by_name(self):
+        self.assertEqual(self.search(name="*.txt"), (0, ["a.txt", "sub/b.txt"]))
+        self.assertEqual(self.search(name="*.TXT", ignore_case=True), (0, ["a.txt", "sub/b.txt"]))
+
+    def test_text_in_files_of_a_name(self):
+        self.assertEqual(self.search(pattern="Denver", name="*.md"), (0, ["sub/c.md:1:Denver"]))
+
+    def test_under_a_path(self):
+        self.assertEqual(self.search(pattern="enver", path="sub"),
+                         (0, ["sub/b.txt:1:the denver team", "sub/c.md:1:Denver"]))
+        self.assertEqual(self.search(pattern="Denver", path="a.txt"), (0, ["a.txt:2:The Denver office"]))
+
+    def test_a_regular_expression(self):
+        self.assertEqual(self.search(pattern="^alpha$"), (0, ["a.txt:1:alpha"]))
+        self.assertEqual(self.search(pattern="Den.er (office|team)"), (0, ["a.txt:2:The Denver office"]))
+
+    def test_nothing_found_is_not_a_failure(self):
+        self.assertEqual(self.search(pattern="Zanzibar"), (0, ["No matches."]))
+        self.assertEqual(self.search(name="*.pdf"), (0, ["No matches."]))
+
+    def test_a_pattern_that_is_not_a_regular_expression(self):
+        rc, said = self.search(pattern="a(b")
+        self.assertEqual(rc, 1)
+        self.assertTrue(said[0].startswith("error: the pattern is not a valid regular expression"), said)
+
+    def test_nothing_to_search_for(self):
+        rc, said = self.search()
+        self.assertEqual(rc, 1)
+        self.assertIn("nothing to search for", said[0])
+
+    def test_outside_its_two_places(self):
+        for path in ("/etc", "..", "sub/../.."):
+            rc, said = self.search(pattern="root", path=path)
+            self.assertEqual(rc, 1, path)
+            self.assertIn("outside the working directory", said[0], path)
+
+    def test_a_path_that_is_not_there(self):
+        rc, said = self.search(pattern="x", path="nowhere")
+        self.assertEqual(rc, 1)
+        self.assertIn("no such file or directory", said[0])
+
+    def test_a_link_out_of_the_working_directory_is_not_followed(self):
+        os.symlink("/etc", Path(self.work) / "link")
+        self.assertEqual(self.search(pattern="^root:"), (0, ["No matches."]))
+
+    def test_files_that_are_not_text_are_skipped(self):
+        rc, found = self.search(pattern="Denver")
+        self.assertFalse(any("data.bin" in line for line in found))
+
+    def test_at_most_100_lines(self):
+        (Path(self.work) / "many.txt").write_text("".join(f"hit {n}\n" for n in range(1, 151)))
+        rc, found = self.search(pattern="^hit ")
+        self.assertEqual(len(found), 101)
+        self.assertEqual(found[99], "many.txt:100:hit 100")
+        self.assertEqual(found[100], "[... 50 more not shown. Narrow the search: a longer pattern, a name, or a path.]")
+
+    def test_each_line_cut_at_200_characters(self):
+        (Path(self.work) / "wide.txt").write_text("needle " + "z" * 500 + "\n")
+        rc, found = self.search(pattern="needle")
+        self.assertEqual(found, [("wide.txt:1:needle " + "z" * 500)[:200]])
+
+    def test_never_more_than_the_loops_cap(self):
+        (Path(self.work) / "many.txt").write_text("".join(f"hit {n}\n" for n in range(1, 151)))
+        rc, out = run_tool_with(self.work, "search", {"pattern": "^hit "}, {"LOOP_RESULT_BYTES": "400"})
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(out.encode()), 400)
+        self.assertIn("more not shown", out.rstrip("\n").split("\n")[-1])
+
+    def test_the_same_order_every_time(self):
+        for name in ("z.txt", "m.txt", "b.txt"):
+            (Path(self.work) / name).write_text("order\n")
+        self.assertEqual(self.search(pattern="order"), (0, ["b.txt:1:order", "m.txt:1:order", "z.txt:1:order"]))
+
+    def test_saved_output_when_the_loop_says_where_it_is(self):
+        saved = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, saved, ignore_errors=True)
+        (Path(saved) / "call_00001.out").write_text("first\nsecond\n")
+        rc, out = run_tool_with(self.work, "search", {"pattern": "second", "path": saved}, {"LOOP_OUTPUT_DIR": saved})
+        self.assertEqual((rc, out), (0, f"{saved}/call_00001.out:2:second\n"))
+        rc, out = run_tool_with(self.work, "search", {"pattern": "second", "path": saved}, {"LOOP_OUTPUT_DIR": ""})
+        self.assertEqual(rc, 1)
+
+    def test_in_the_shipped_policy_it_runs_without_asking(self):
+        rules = json.loads(POLICY.read_text())["rules"]
+        self.assertIn({"tool": "search", "action": "run"}, rules)
 
 
 # Run every test when this file is run as a program. verbosity=2 prints one

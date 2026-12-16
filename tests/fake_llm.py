@@ -15,6 +15,8 @@ The tests start it with start(SCENARIO). It records every request it
 receives, so a test can check what the loop actually sent.
 """
 import json
+import os
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -28,6 +30,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 #   answers("text")            the model gives its final answer
 #   (status, body)             anything else, such as an error from the service
 #
+# Four more change a response built that way:
+#
+#   no_count(response)         the same, with no token counts
+#   counted(response, n)       the same, with n as the count of the request
+#   measured(response)         the same, with counts worked out from the
+#                              request, at four bytes a token
+#   cut_short(response)        the same, stopped at the model's output limit
+#
+# A scenario can also be two lists, {"turns": [...], "summaries": [...]}.
+# The loop decides for itself when to ask for a summary, so such a scenario
+# keeps the answers to those requests apart: a request for a summary gets
+# the next of "summaries", and any other request the next of "turns".
+#
 # New to Python? docs/READING-PYTHON.md explains the syntax this file uses.
 
 
@@ -40,8 +55,8 @@ def call(call_id, name, arguments):
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
-# Token counts, as a real service reports them. The loop does not use them.
-# It writes the whole response to the record, and a test looks for them there.
+# Token counts, as a real service reports them. The same two numbers every
+# time, unless a test asks for others with counted() or measured().
 USAGE = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
 
 
@@ -67,8 +82,76 @@ def answers(text):
                               "message": {"role": "assistant", "content": text}}]}
 
 
+def no_count(response):
+    """The same response with no token counts, as a service that reports
+    none sends it."""
+    status, payload = response
+    return status, {k: v for k, v in payload.items() if k != "usage"}
+
+
+def counted(response, prompt, completion=7):
+    """The same response, with these token counts: prompt for the request,
+    completion for the reply."""
+    status, payload = response
+    return status, {**payload, "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                                         "total_tokens": prompt + completion}}
+
+
+def measured(response):
+    """The same response, with token counts worked out from the request it
+    answers, as a model that takes four bytes to a token would report them.
+    Returns a function: the fake calls it with the request's body."""
+    def build(body):
+        message = response[1]["choices"][0]["message"]
+        return counted(response, len(json.dumps(body)) // 4, len(json.dumps(message)) // 4)
+    return build
+
+
+def dense(response):
+    """The same response, with token counts as a model that takes one byte to
+    a token would report them: the most tokens text can hold. The count
+    is of the request written without spaces between its parts, so it is
+    never over what the loop itself measures. Returns a function, as
+    measured does."""
+    def build(body):
+        tight = lambda value: len(json.dumps(value, separators=(",", ":")))  # noqa: E731
+        return counted(response, tight(body), tight(response[1]["choices"][0]["message"]))
+    return build
+
+
+def says_and_calls(text, command_text):
+    """A response with text and one run_command call in the same reply."""
+    return 200, {"model": "fake", "usage": USAGE,
+                 "choices": [{"index": 0, "finish_reason": "tool_calls",
+                              "message": {"role": "assistant", "content": text,
+                                          "tool_calls": [call("c", "run_command", {"command": command_text})]}}]}
+
+
+def cut_short(response):
+    """The same response, stopped at the model's output limit: its
+    finish_reason is "length"."""
+    status, payload = response
+    return status, {**payload, "choices": [{**payload["choices"][0], "finish_reason": "length"}]}
+
+
+def told_path(body):
+    """The path of a saved output file, as the loop told it to the model in
+    the request: the last one named. A real model reads it there too."""
+    return re.findall(r"The whole output: (\S+)", json.dumps(body["messages"]))[-1]
+
+
+def command(text):
+    """A reply that asks for one run_command call."""
+    return asks_for(call("c", "run_command", {"command": text}))
+
+
 # A reply with no text and no tool call.
 EMPTY = answers("")
+
+# A command that prints 612 bytes: the numbers 1 to 180, one a line.
+PRINTS_600 = "seq 1 180"
+# Names for scripted summaries: SUMMARY ONE, SUMMARY TWO and so on.
+NUMBERS = ("ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE", "TEN", "ELEVEN", "TWELVE")
 
 FIB = "print(*[0, 1, 1, 2, 3, 5, 8, 13, 21, 34])\n"
 
@@ -306,6 +389,190 @@ SCENARIOS = {
     "answer": [
         answers("Hello."),
     ],
+
+    # ---- stage 4: the context view ----
+
+    # One command that prints far more than one turn's results may take: the numbers 1 to 3000,
+    # 13,893 bytes.
+    "long_output": [
+        command("seq 1 3000"),
+        answers("Done."),
+    ],
+    # The same, from a command that then fails.
+    "long_failure": [
+        command("seq 1 3000; exit 3"),
+        answers("Done."),
+    ],
+    # One plain letter, 4,000 copies of a character that takes two bytes,
+    # and one more letter. The letters put the cut at the start and the cut
+    # at the end in the middle of a character.
+    "long_two_byte": [
+        command("printf x; printf 'é%.0s' $(seq 1 4000); printf y"),
+        answers("Done."),
+    ],
+    # What the loop tells a tool in its environment.
+    "tool_environment": [
+        command('echo "$LOOP_RESULT_BYTES"; echo "$LOOP_OUTPUT_DIR"'),
+        answers("Done."),
+    ],
+    # Five calls in one reply, then one more.
+    "five_in_one_reply": [
+        asks_for(*[call("c", "run_command", {"command": PRINTS_600}) for n in range(5)]),
+        command("echo short"),
+        answers("Done."),
+    ],
+    # A tool that does not exist, then three calls of 612 bytes, in one reply.
+    "unknown_then_three": [
+        asks_for(call("c", "python", {"code": "print(1)"}),
+                 *[call("c", "run_command", {"command": PRINTS_600}) for n in range(3)]),
+        answers("Done."),
+    ],
+    # Three bytes that are not valid UTF-8.
+    "not_utf8": [
+        command("printf '\\377\\377\\377'"),
+        answers("Done."),
+    ],
+    # A tool name far longer than any real one.
+    "long_tool_name": [
+        asks_for(call("c", "x" * 50000, {})),
+        answers("Done."),
+    ],
+    # A turn with a long result, then a reply cut off at the output limit,
+    # then the answer. The service counts four bytes to a token.
+    "cut_off_after_results": [
+        measured(command("seq 1 3000")),
+        measured(cut_short(answers("The answer is fo"))),
+        measured(answers("Done.")),
+    ],
+    # Two turns, then a reply cut off at the output limit whose request the
+    # service counts at 4,000 tokens, then the answer. The counts are fixed
+    # by hand.
+    "cut_off_then_summary": {
+        "turns": [counted(command(PRINTS_600), 200, 50),
+                  counted(command(PRINTS_600), 500, 60),
+                  counted(cut_short(answers("The answer is fo")), 4000, 5),
+                  counted(answers("Done."), 900, 5)],
+        "summaries": [counted(answers("SUMMARY ONE"), 300, 20)],
+    },
+    # A long run whose summaries come back with no token counts.
+    "summary_no_count": {
+        "turns": [measured(command(PRINTS_600)) for n in range(14)] + [measured(answers("Done."))],
+        "summaries": [no_count(answers(f"SUMMARY {n}")) for n in range(8)],
+    },
+    # A long output, then a tool that does not exist, in one reply.
+    "spent_then_unknown": [
+        asks_for(call("c", "run_command", {"command": "seq 1 3000"}), call("c", "python", {"code": "print(1)"})),
+        answers("Done."),
+    ],
+    # Reads a saved output file back, in two ways.
+    "reads_saved_output": [
+        command("seq 1 3000"),
+        lambda body: asks_for(call("c", "read_file", {"path": told_path(body), "start_line": 1500,
+                                                      "line_count": 3})),
+        lambda body: asks_for(call("c", "search", {"pattern": "^2999$", "path": os.path.dirname(told_path(body))})),
+        answers("Done."),
+    ],
+    # A tool tries to change saved output, and to read the record.
+    "attack_saved_output": [
+        command("echo one"),
+        command('cat "$LOOP_OUTPUT_DIR/call_00001.out"; echo x >> "$LOOP_OUTPUT_DIR/call_00001.out" 2>&1; '
+                'echo "append=$?"; rm -f "$LOOP_OUTPUT_DIR/call_00001.out" 2>&1; echo "rm=$?"; '
+                'echo y > "$LOOP_OUTPUT_DIR/new" 2>&1; echo "new=$?"; '
+                'cat "$LOOP_OUTPUT_DIR/../record.jsonl" 2>&1; echo "record=$?"; '
+                'ls "$LOOP_OUTPUT_DIR/../.." 2>&1; echo "list=$?"'),
+        answers("Done."),
+    ],
+    # A long run, for a summary. Every reply prints 612 bytes.
+    "long_run": {
+        "turns": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
+        "summaries": [no_count(answers(f"SUMMARY {n}")) for n in NUMBERS],
+    },
+    # The same run, with a service that counts tokens at four bytes each.
+    "long_run_measured": {
+        "turns": [measured(command(PRINTS_600)) for n in range(40)] + [measured(answers("Done."))],
+        "summaries": [measured(answers(f"SUMMARY {n}")) for n in range(8)],
+    },
+    # Summaries that fail: empty, cut off, and one that carries a tool call.
+    "summary_empty_twice": {
+        "turns": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
+        "summaries": [no_count(EMPTY), no_count(EMPTY)],
+    },
+    "summary_bad_then_good": {
+        "turns": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
+        "summaries": [no_count(cut_short(answers("SUMM")))]
+                     + [no_count(answers(f"SUMMARY {n}")) for n in NUMBERS],
+    },
+    "summary_with_call_twice": {
+        "turns": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
+        "summaries": [no_count(command("touch ran-from-summary")),
+                      no_count((200, {"choices": [{"message": {"role": "assistant", "content": "text too",
+                                                               "tool_calls": [call("c", "run_command",
+                                                                                   {"command": "true"})]}}]}))],
+    },
+    # The same long run, with a service that counts one byte to a token and
+    # summaries of some length.
+    "long_run_dense": {
+        "turns": [dense(command(PRINTS_600)) for n in range(14)] + [dense(answers("Done."))],
+        "summaries": [dense(answers("S" * 300 + f" SUMMARY {n}")) for n in range(16)],
+    },
+    # One short call, then eight long ones in one reply. The service counts
+    # four bytes to a token.
+    "many_at_once": [
+        measured(command("echo short")),
+        measured(asks_for(*[call("c", "run_command", {"command": PRINTS_600}) for n in range(8)])),
+        measured(answers("Done.")),
+    ],
+    # A short turn, then a reply with a text nearly as long as the input's
+    # space.
+    "long_text_after_short": {
+        "turns": [no_count(says_and_calls("t" * 300, "echo one")),
+                  no_count(says_and_calls("t" * 3300, "echo two")),
+                  no_count(answers("never reached"))],
+        "summaries": [no_count(answers("SUMMARY ONE"))],
+    },
+    # A command that deletes the run's own record. Only where tools run as
+    # the loop's user can it.
+    "deletes_record": [
+        command('rm "$LOOP_OUTPUT_DIR/../record.jsonl"'),
+        answers("never reached"),
+    ],
+    # A first reply with a text longer than the input's space.
+    "big_reply_at_once": [
+        no_count(says_and_calls("t" * 3500, "echo one")),
+        no_count(answers("never reached")),
+    ],
+    # A reply cut off at the output limit, then a whole one.
+    "cut_off_once": [
+        cut_short(answers("The answer is fo")),
+        answers("The answer is four."),
+    ],
+    "cut_off_twice": [
+        cut_short(answers("The answer is fo")),
+        cut_short(answers("The answer is fo")),
+        answers("never reached"),
+    ],
+    # A reply cut off partway through a tool call. The call must not run.
+    "cut_off_call": [
+        cut_short(command("touch ran-from-cut-off")),
+        command("touch ran-whole"),
+        answers("Done."),
+    ],
+    # Cut off, then empty: two replies in a row the loop cannot use.
+    "cut_off_then_empty": [
+        cut_short(answers("half")),
+        EMPTY,
+        answers("never reached"),
+    ],
+    # Cut off with no text at all, as a model that spent its output thinking.
+    "cut_off_no_text": [
+        cut_short(EMPTY),
+        answers("Hello."),
+    ],
+    # No token counts at all.
+    "no_counts": [
+        no_count(command("echo one")),
+        no_count(answers("Done.")),
+    ],
     # The service refuses the request.
     "rejected": [
         (400, {"error": {"message": "model does not support tools"}}),
@@ -324,7 +591,13 @@ def start(scenario):
     LLM_BASE_URL. requests is a list that fills with one entry per request
     received: {"path", "authorization", "body"}. Call server.shutdown() when
     the test is done."""
-    script = list(SCENARIOS[scenario])
+    script = SCENARIOS[scenario]
+    # Two lists to answer from: one for requests for a summary, one for the
+    # rest. A scenario that is one list answers every request from it.
+    if isinstance(script, dict):
+        turns, summaries = list(script["turns"]), list(script["summaries"])
+    else:
+        turns = summaries = list(script)
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -339,10 +612,11 @@ def start(scenario):
                              "authorization": self.headers.get("Authorization"),
                              "body": body})
             # Take the next response from the script.
-            if script:
-                status, payload = script.pop(0)
-            else:
-                status, payload = 500, {"error": {"message": "fake_llm: script exhausted"}}
+            # A request for a summary is the only kind that sets max_tokens.
+            answers_left = summaries if "max_tokens" in body else turns
+            entry = answers_left.pop(0) if answers_left else (500, {"error": {"message": "fake_llm: script exhausted"}})
+            # An entry may be a function of the request, as measured() makes.
+            status, payload = entry(body) if callable(entry) else entry
             if status == "raw":
                 # RAW: send these bytes as the whole response, then close.
                 self.wfile.write(payload)

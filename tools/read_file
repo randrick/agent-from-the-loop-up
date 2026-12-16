@@ -5,16 +5,26 @@
 # SPDX-License-Identifier: MIT
 # Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
 #
-# Tool: read_file. Return the content of one file inside the working directory.
+# Tool: read_file. Return the content of one file, or a run of its lines.
 #
 # The tool protocol (the same for every tool):
 #   read_file --schema    print this tool's description as JSON, then exit 0
-#   read_file < args      read {"path": "..."} on standard input, print the
-#                         file, exit 0; or print "error: ..." and exit 1
+#   read_file < args      read {"path": "...", "start_line": N, "line_count": N}
+#                         on standard input, print the lines, exit 0; or print
+#                         "error: ..." and exit 1
 #
-# Working only inside the working directory is part of what this tool is, the
-# way reading a file and never deleting one is. It is not a security boundary:
-# the run_command tool can still read any file in the container.
+# It reads in two places: the working directory, and the saved output of this
+# run's earlier calls. Working only there is part of what this tool is, the
+# way reading a file and never deleting one is. It is not a security
+# boundary: the run_command tool can still read any file in the container.
+#
+# The loop shows the model only so much of one result. It tells every tool
+# how much, in LOOP_RESULT_BYTES. This tool stays under it by returning whole
+# lines and saying which ones, so a long file is read in pieces:
+#
+#   [lines 1 to 38 of 131. More follow: call read_file again with start_line 39.]
+#
+# Run by hand, with LOOP_RESULT_BYTES not set, it returns everything asked for.
 
 # New to bash? docs/READING-BASH.md explains the syntax this file uses.
 
@@ -27,34 +37,59 @@ if [[ ${1:-} == --schema ]]; then
     cat <<'EOF'
 {"type": "function", "function": {
   "name": "read_file",
-  "description": "Return the content of a file in the working directory.",
+  "description": "Return the content of a file. A long file comes back in pieces: the last line of the result then says which lines were returned and how to ask for the next ones. It reads files in the working directory and the saved output of earlier calls.",
   "parameters": {"type": "object", "required": ["path"],
-    "properties": {"path": {"type": "string", "description": "the file's path, relative to the working directory"}}}}}
+    "properties": {
+      "path": {"type": "string", "description": "the file's path, relative to the working directory, or the full path of a saved output file"},
+      "start_line": {"type": "integer", "description": "the first line to return, counted from 1 (default 1)"},
+      "line_count": {"type": "integer", "description": "the most lines to return (default: as many as fit in one result)"}}}}}
 EOF
     exit 0
 fi
 
-# Read the path from the arguments on standard input. jq -r prints it as
-# plain text. "// empty" gives nothing when the field is missing.
-path=$(jq -r '.path // empty') || {
+# The arguments are read three times below, so keep them. cat with no file
+# name copies standard input. jq -r prints a field as plain text. "// empty"
+# gives nothing when the field is missing, and "// 1" gives 1.
+args=$(cat)
+path=$(jq -r '.path // empty' <<<"$args") || {
     echo 'error: the arguments are not valid JSON. Send one JSON object with a "path" string.'
     exit 1
 }
+start=$(jq -r '.start_line // 1' <<<"$args")
+count=$(jq -r '.line_count // empty' <<<"$args")
 if [[ -z $path ]]; then
     echo "error: path is empty. Send the path of the file to read."
     exit 1
 fi
+# =~ tests text against a pattern. ^[0-9]+$ is one or more digits and nothing
+# else. (( ... )) does arithmetic.
+if [[ ! $start =~ ^[0-9]+$ ]] || (( start < 1 )); then
+    echo "error: start_line must be a whole number, 1 or more."
+    exit 1
+fi
+if [[ -n $count ]] && { [[ ! $count =~ ^[0-9]+$ ]] || (( count < 1 )); }; then
+    echo "error: line_count must be a whole number, 1 or more."
+    exit 1
+fi
 
-# Keep to the working directory. realpath turns both paths into absolute ones
-# with every "..", "." and symbolic link resolved (-m: the path need not
-# exist). The file is allowed only if what remains starts with the working
-# directory, so "../secret" and a link that points outside are both refused.
-# "$root"/* is the working directory, a slash, then anything. The slash
-# matters: without it, /work2 would pass as being inside /work.
+# Keep to the two places this tool reads. realpath turns a path into an
+# absolute one with every "..", "." and symbolic link resolved (-m: the path
+# need not exist). The file is allowed only if what remains starts with the
+# working directory or with the saved output directory, so "../secret" and a
+# link that points outside are both refused. "$root"/* is the directory, a
+# slash, then anything. The slash matters: without it, /work2 would pass as
+# being inside /work.
 root=$(realpath -m .)
 target=$(realpath -m -- "$path")
-if [[ $target != "$root"/* ]]; then
-    echo "error: $path is outside the working directory. Use a path inside it."
+allowed=no
+[[ $target == "$root"/* ]] && allowed=yes
+# ${LOOP_OUTPUT_DIR:-} is that variable, or nothing if it is not set.
+if [[ -n ${LOOP_OUTPUT_DIR:-} ]]; then
+    saved=$(realpath -m -- "$LOOP_OUTPUT_DIR")
+    [[ $target == "$saved"/* ]] && allowed=yes
+fi
+if [[ $allowed == no ]]; then
+    echo "error: $path is outside the working directory. Use a path inside it, or the path of a saved output file."
     exit 1
 fi
 if [[ ! -f $target ]]; then
@@ -62,8 +97,77 @@ if [[ ! -f $target ]]; then
     exit 1
 fi
 
-# Print the file. cat prints it whole, however long it is.
-if ! cat -- "$target"; then
+# The most this tool may print, in bytes: the loop's allocation for one
+# turn's results. 0 means there is none.
+cap=${LOOP_RESULT_BYTES:-0}
+[[ $cap =~ ^[0-9]+$ ]] || cap=0
+# -r is true for a file this user may read.
+if [[ ! -r $target ]]; then
     echo "error: could not read $path."
     exit 1
 fi
+size=$(wc -c <"$target")
+
+# The whole file was asked for and it fits: print it as it is. cat prints it
+# whole.
+if (( start == 1 )) && [[ -z $count ]] && (( cap == 0 || size <= cap )); then
+    if ! cat -- "$target"; then
+        echo "error: could not read $path."
+        exit 1
+    fi
+    exit 0
+fi
+
+# Otherwise print whole lines, from start_line, until line_count lines are
+# printed or the next line would pass the limit. Then say which lines those
+# were. awk reads the file a line at a time: NR is the number of the line it
+# is on, and $0 is the line.
+total=$(awk 'END { print NR }' "$target")
+# An empty file has nothing to print, and that is not an error.
+if (( total == 0 && start == 1 )); then
+    exit 0
+fi
+if (( start > total )); then
+    echo "error: $path has $total lines, so there is no line $start."
+    exit 1
+fi
+# Leave room under the limit for the closing line.
+room=0
+if (( cap > 0 )); then
+    room=$(( cap > 240 ? cap - 120 : cap / 2 ))
+fi
+# LC_ALL=C makes awk count bytes, which is what the limit is in.
+#   -v name=value   hands awk a variable
+LC_ALL=C awk -v start="$start" -v count="${count:-0}" -v room="$room" -v total="$total" '
+    NR < start { next }                             # not there yet
+    count > 0 && NR >= start + count { exit }       # enough lines
+    {
+        len = length($0) + 1                        # the line and its new line
+        if (room > 0 && used + len > room) {
+            if (shown == 0) {
+                # One line longer than a whole result: show its start.
+                print substr($0, 1, room)
+                cut = 1
+                last = NR
+            }
+            exit
+        }
+        print
+        used += len
+        shown++
+        last = NR
+    }
+    END {
+        if (cut) {
+            if (last < total)
+                printf "[line %d of %d is longer than one result can show. Its first %d bytes are above. The next line is start_line %d.]\n", last, total, room, last + 1
+            else
+                printf "[line %d of %d is longer than one result can show. Its first %d bytes are above.]\n", last, total, room
+        } else if (last < total)
+            printf "[lines %d to %d of %d. More follow: call read_file again with start_line %d.]\n", start, last, total, last + 1
+        else if (start > 1)
+            printf "[lines %d to %d of %d, the end of the file.]\n", start, last, total
+    }' "$target" || {
+    echo "error: could not read $path."
+    exit 1
+}

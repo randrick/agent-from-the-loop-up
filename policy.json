@@ -1,7 +1,10 @@
 {
   "max_steps": 50,
+  "results_share": 0.25,
+  "reply_share": 0.25,
   "rules": [
     {"tool": "read_file",   "action": "run"},
+    {"tool": "search",      "action": "run"},
     {"tool": "write_file",  "action": "run"},
     {"tool": "edit_file",   "action": "run"},
     {"tool": "run_command", "action": "ask",

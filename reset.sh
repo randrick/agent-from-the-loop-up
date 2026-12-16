@@ -8,7 +8,7 @@
 # Put things back to a clean start. This deletes the two Docker volumes that
 # the README's commands use:
 #
-#   stage3          the model's working directory: every file it made
+#   stage4          the model's working directory: every file it made
 #   loop-up-state   the loop's state directory: every tenant's records
 #
 # After it, the next run starts the way the first one did, with an empty
@@ -54,7 +54,7 @@ fi
 
 # What a volume holds, in words, for the list shown before deleting.
 describe() {
-    if [[ $1 == stage3 ]]; then
+    if [[ $1 == stage4 ]]; then
         echo "the model's working directory and every file in it"
     else
         echo "the loop's state: every tenant's records"
@@ -64,7 +64,7 @@ describe() {
 # Which of the two volumes exist. "docker volume inspect" fails for a volume
 # that does not exist, and its output is not needed.
 found=""
-for volume in stage3 loop-up-state; do
+for volume in stage4 loop-up-state; do
     if docker volume inspect "$volume" >/dev/null 2>&1; then
         found="$found $volume"
     fi
