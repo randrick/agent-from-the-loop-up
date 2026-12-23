@@ -66,7 +66,7 @@ Thinking is off by default because Ollama is much faster that way with the model
 4. [An AI Agent From the Loop Up: Policy](https://www.linkedin.com/pulse/ai-agent-from-loop-up-policy-ray-andrick-kio2c) (tag `article-04`)
 5. [An AI Agent From the Loop Up: The Record](https://www.linkedin.com/pulse/ai-agent-from-loop-up-record-ray-andrick-aolde) (tag `article-05`)
 6. [An AI Agent From the Loop Up: The Context View](https://www.linkedin.com/pulse/ai-agent-from-loop-up-context-ray-andrick-8rdzc) (tag `article-06`)
-7. An AI Agent From the Loop Up: The Sandbox (tag `article-07`)
+7. [An AI Agent From the Loop Up: The Sandbox](https://www.linkedin.com/pulse/ai-agent-from-loop-up-sandbox-ray-andrick-t8voc) (tag `article-07`)
 
 ## Article 7: the sandbox
 
