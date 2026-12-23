@@ -60,6 +60,13 @@ from pathlib import Path
 # Every run gets a tenant named "test" and a state directory of its own,
 # unless the test sets TENANT or STATE_DIR itself.
 #
+# The loop is started in self.top, which stands for the working volume. A
+# tenant's own working directory is tenants/<tenant> inside it, and self.work
+# is that directory for the tenant "test". Tools run beside the loop here:
+# TOOL_RUNNER is not set. The groups near the end start the loop with
+# TOOL_RUNNER=docker, against a stand-in for the docker command and, where a
+# real Docker is in reach, against that.
+#
 # To run one group of tests: python3 tests/test_loop.py TestNormalRun
 #
 # New to Python? docs/READING-PYTHON.md explains the syntax this file uses.
@@ -68,6 +75,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True  # leave no __pycache__ directory behind
 import fake_llm  # noqa: E402  (found through the line above)
+from fake_llm import answers, asks_for, call, command  # noqa: E402
 
 # Test the loop.py beside this directory if there is one, else the installed one.
 LOOP = HERE.parent / "loop.py"
@@ -75,7 +83,6 @@ if not LOOP.exists():
     LOOP = Path(shutil.which("loop.py") or "loop.py")
 TOOLS = LOOP.resolve().parent / "tools"
 POLICY = LOOP.resolve().parent / "policy.json"
-EXAMPLE_POLICY = LOOP.resolve().parent / "policy-example.json"
 REPORTS_POLICY = LOOP.resolve().parent / "policy-reports.json"
 EXAMPLE_TENANT_POLICY = LOOP.resolve().parent / "tenants" / "example" / "policy.json"
 INSTRUCTION = LOOP.resolve().parent / "summary-instruction.txt"
@@ -90,18 +97,33 @@ class Run:
 
 def read_record(text):
     """The events in a record, given its text. A last line that is not valid
-    JSON is skipped: it is what a write cut short leaves behind. A line like
-    that anywhere else is an error, and is raised."""
+    JSON is skipped: it is what a write cut short leaves behind. So is every
+    line a run_resumed event names: from its torn_line up to the event
+    itself. A line like that anywhere else is an error, and is raised.
+
+    This shares no code with the loop, like rebuild_requests below."""
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()  # the text ends with a new line, so the last piece is empty
-    events = []
-    for n, line in enumerate(lines):
+    parsed = []
+    for line in lines:
         try:
-            events.append(json.loads(line))
+            parsed.append(json.loads(line))
         except ValueError:
-            if n != len(lines) - 1:
-                raise
+            parsed.append(None)
+    named = set()
+    for number, e in enumerate(parsed, 1):
+        if isinstance(e, dict) and e.get("event") == "run_resumed" and e.get("torn_line") is not None:
+            named.update(range(e["torn_line"], number))
+    events = []
+    for number, e in enumerate(parsed, 1):
+        if number in named:
+            continue
+        if e is None:
+            if number != len(parsed):
+                raise ValueError(f"line {number} of the record is not JSON")
+            continue
+        events.append(e)
     return events
 
 
@@ -119,21 +141,26 @@ def rebuild_requests(events):
     view, the test that calls it would compare that code with itself.
     """
     first = events[0]
+    # The settings in force: those of run_started, then those of the nearest
+    # run_resumed above the request.
+    now = first
     # What the view is made from: (seq, whether it is a summary, the message).
     kept = [(first["seq"], False, {"role": "user", "content": first["request"]})]
     bodies = []
     for e in events[1:]:
-        if e["event"] == "model_request":
+        if e["event"] == "run_resumed":
+            now = e
+        elif e["event"] == "model_request":
             view = [(is_summary, message) for seq, is_summary, message in kept]
-            if e["purpose"] == "turn":
-                body = {"model": first["model"], "messages": [message for is_summary, message in view]}
-                if first["tools"]:
-                    body["tools"] = first["tools"]
+            if e["purpose"] == "main":
+                body = {"model": now["model"], "messages": [message for is_summary, message in view]}
+                if now["tools"]:
+                    body["tools"] = now["tools"]
             else:
-                body = {"model": first["model"], "max_tokens": first["summary_tokens"],
-                        "messages": request_for_a_summary(first, view)}
-            if first["reasoning_effort"] is not None:
-                body["reasoning_effort"] = first["reasoning_effort"]
+                body = {"model": now["model"], "max_tokens": now["summary_tokens"],
+                        "messages": request_for_a_summary(now, view)}
+            if now["reasoning_effort"] is not None:
+                body["reasoning_effort"] = now["reasoning_effort"]
             bodies.append(body)
         elif e["event"] in ("model_reply", "message_added", "tool_result") and e["message"] is not None:
             kept.append((e["seq"], False, e["message"]))
@@ -164,10 +191,23 @@ def request_for_a_summary(first, view):
             + [{"role": "user", "content": first["summary_instruction"].strip()}])
 
 
-def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None, typed_early="",
-             file_limit=None, started=None, out_to=None, instruction=True):
-    """Run loop.py in the directory work against the fake playing scenario.
-    The timeout turns a loop that hangs into a failed test.
+def run_loop(top, scenario=None, request="Do it", env=None, args=None, tty=None, typed_early="",
+             file_limit=None, started=None, out_to=None, instruction=True, path=None, err_to_file=False,
+             patience=30):
+    """Run loop.py in the directory top against the fake playing scenario.
+    The timeout turns a loop that hangs into a failed test. top stands for
+    the working volume: the tenant's own working directory is
+    tenants/<tenant> inside it.
+
+    path, a directory, is put in front of PATH, for a test that gives the
+    loop a stand-in for the docker command.
+
+    err_to_file sends the loop's standard error to a file in place of the
+    pipe the test normally reads it from. A test that kills the loop
+    outright needs it: a command the loop leaves behind keeps the pipe
+    open, and the test would wait for that command to end.
+
+    With RESUME in env, no request is passed, as the loop requires.
 
     Unless env sets POLICY_FILE, the loop gets a policy that lets every tool
     run, so the tests of stage 1's mechanics are not about policy.
@@ -198,7 +238,10 @@ def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None
     """
     env = dict(env or {})
     scratch = Path(tempfile.mkdtemp())
+    work = top
     env.setdefault("TENANT", "test")
+    if args is None and env.get("RESUME"):
+        args = []
     env.setdefault("LLM_CONTEXT_WINDOW", "100000")
     if "STATE_DIR" not in env:
         (scratch / "state").mkdir()
@@ -219,8 +262,11 @@ def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None
     # plus the ones for this test.
     full_env = {k: v for k, v in os.environ.items()
                 if k not in ("LLM_API_KEY", "LLM_REASONING_EFFORT", "LLM_CONTEXT_WINDOW", "TOOLS_DIR",
-                             "POLICY_FILE", "MAX_STEPS", "TENANT", "STATE_DIR", "TOOL_USER")}
+                             "POLICY_FILE", "MAX_ITERATIONS", "MAX_STEPS", "TENANT", "STATE_DIR", "TOOL_USER",
+                             "TOOL_RUNNER", "TOOL_IMAGE", "WORK_VOLUME", "STATE_VOLUME", "RESUME")}
     full_env.update({"LLM_BASE_URL": url, "LLM_MODEL": "fake", **env})
+    if path:
+        full_env["PATH"] = f"{path}:{full_env.get('PATH', '')}"
     # The loop starts in a session of its own (start_new_session), which has
     # no terminal. For a test that wants one, a pseudo-terminal is made and
     # attached to that session before the loop starts (TIOCSCTTY).
@@ -239,10 +285,11 @@ def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None
     # its output, error output and exit code. Stop the fake afterwards,
     # whatever happened ("finally").
     shown = []
+    err_file = open(scratch / "stderr", "w+") if err_to_file else None
     try:
         proc = subprocess.Popen([sys.executable, str(LOOP)] + ([request] if args is None else args),
                                 cwd=work, env=full_env, stdin=subprocess.DEVNULL,
-                                stdout=out_to or subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                stdout=out_to or subprocess.PIPE, stderr=err_file or subprocess.PIPE, text=True,
                                 start_new_session=True, preexec_fn=setup,
                                 pass_fds=(slave,) if slave is not None else ())
         if started:
@@ -253,10 +300,14 @@ def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None
             watcher = threading.Thread(target=answer_questions, args=(master, list(tty), shown))
             watcher.start()
         try:
-            out, err = proc.communicate(timeout=30)
+            out, err = proc.communicate(timeout=patience)
         except subprocess.TimeoutExpired:
             proc.kill()
             raise
+        if err_file:
+            err_file.seek(0)
+            err = err_file.read()
+            err_file.close()
         if master is not None:
             watcher.join(timeout=5)
     finally:
@@ -267,12 +318,20 @@ def run_loop(work, scenario=None, request="Do it", env=None, args=None, tty=None
         records = find_records(env["STATE_DIR"]) if os.path.isdir(env["STATE_DIR"]) else {}
         shutil.rmtree(scratch, ignore_errors=True)
     r = Run()
-    r.rc, r.out, r.err, r.requests, r.work = proc.returncode, out, err, requests, Path(work)
+    r.rc, r.out, r.err, r.requests = proc.returncode, out, err, requests
+    r.work = Path(top) / "tenants" / env["TENANT"]
     r.tty = "".join(shown)
     r.records = records
     # The events of this run's record: the newest in the state directory.
     # Run ids sort in the order the runs started.
-    r.record = read_record(list(records.values())[-1]) if records else None
+    # This run's record: the newest of this tenant's, or the one RESUME
+    # names. A state directory that other runs share holds theirs too.
+    mine = [text for path, text in records.items()
+            if f"/tenants/{env['TENANT']}/runs/{env.get('RESUME') or ''}" in path]
+    try:
+        r.record = read_record(mine[-1]) if mine else None
+    except ValueError:
+        r.record = None  # a record a test broke on purpose
     return r
 
 
@@ -346,13 +405,17 @@ def tool_results(r, request_index):
 
 
 class LoopTest(unittest.TestCase):
-    # A fresh, empty working directory for every test, removed afterwards.
+    # A fresh, empty directory for every test, removed afterwards. It stands
+    # for the working volume. The working directory of the tenant "test" is
+    # made in it ahead of the loop, so a test can put files there first.
     def setUp(self):
-        self.work = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.work, ignore_errors=True)
+        self.top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.top, ignore_errors=True)
+        self.work = os.path.join(self.top, "tenants", "test")
+        os.makedirs(self.work)
 
     def run_loop(self, *a, **kw):
-        return run_loop(self.work, *a, **kw)
+        return run_loop(self.top, *a, **kw)
 
 
 class TestNormalRun(LoopTest):
@@ -465,6 +528,11 @@ class TestBadArguments(LoopTest):
     def test_wrong_type(self):
         self.assertIn("arguments.command must be string, not integer", self.results[2])
 
+    def test_true_is_called_a_boolean(self):
+        r = self.run_loop([asks_for(call("c", "run_command", {"command": True})), answers("Done.")])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertIn("arguments.command must be string, not boolean", tool_results(r, 1)[0]["content"])
+
     def test_refused_calls_do_not_run_and_later_calls_do(self):
         self.assertTrue(all(c.startswith("error: invalid arguments") for c in self.results[:3]))
         self.assertEqual(self.results[3], "exit 0\nwrote 2 bytes to good.txt")
@@ -542,7 +610,8 @@ class TestNewTool(LoopTest):
             "if [[ ${1:-} == --schema ]]; then\n"
             "  echo '{\"type\":\"function\",\"function\":{\"name\":\"shout\","
             "\"description\":\"Return the text in capitals.\",\"parameters\":{\"type\":\"object\","
-            "\"required\":[\"text\"],\"properties\":{\"text\":{\"type\":\"string\"}}}}}'\n"
+            "\"required\":[\"text\"],\"properties\":{\"text\":{\"type\":\"string\"}}}},"
+            "\"runs\":{\"in\":\"container\",\"work\":\"none\",\"output\":\"none\"}}'\n"
             "  exit 0\n"
             "fi\n"
             "echo 'a note for the person running the loop' >&2\n"
@@ -602,8 +671,9 @@ class TestLoading(LoopTest):
         self.assertEqual(r.rc, 3)
         self.assertIn("--schema exited with 127: jq: command not found", r.err)
 
-    def describe(self, parameters):
-        desc = {"type": "function", "function": {"name": "bad", "description": "d", "parameters": parameters}}
+    def describe(self, parameters, runs=None):
+        desc = {"type": "function", "function": {"name": "bad", "description": "d", "parameters": parameters},
+                "runs": {"in": "container", "work": "none", "output": "none"} if runs is None else runs}
         return self.load(f"echo '{json.dumps(desc)}'\n")
 
     def test_properties_not_an_object(self):
@@ -615,6 +685,20 @@ class TestLoading(LoopTest):
         r = self.describe({"type": "object", "properties": {"text": {"type": "string"}}, "required": "text"})
         self.assertEqual(r.rc, 3)
         self.assertIn('"required" must be a list', r.err)
+
+    def test_a_schema_inside_the_parameters_with_the_wrong_shape(self):
+        # Each of these would otherwise fail later, when a call is checked.
+        for inner, said in (({"type": "string", "enum": 5}, 'its parameters.text: "enum" must be a list'),
+                            ({"type": {"a": 1}}, 'its parameters.text: "type" must be the name of a type'),
+                            ({"type": "object", "properties": 5},
+                             'its parameters.text: "properties" must be an object'),
+                            ({"type": "object", "required": 7}, 'its parameters.text: "required" must be a list'),
+                            ({"type": "array", "items": {"enum": "ab"}},
+                             'its parameters.text[]: "enum" must be a list')):
+            with self.subTest(inner=inner):
+                r = self.describe({"type": "object", "properties": {"text": inner}})
+                self.assertEqual(r.rc, 3, r.err)
+                self.assertIn(said, r.err)
 
     def test_name_differs_from_file_name(self):
         r = self.load("echo '{\"type\":\"function\",\"function\":{\"name\":\"good\",\"description\":\"\","
@@ -685,6 +769,26 @@ class TestService(LoopTest):
         self.assertEqual(r.rc, 2)
         self.assertIn("usage:", r.err)
         self.assertEqual(r.records, {})
+
+    def test_help(self):
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                # Nothing is set: no tenant, no window.
+                r = self.run_loop(None, args=[flag], env={"TENANT": "", "LLM_CONTEXT_WINDOW": ""})
+                self.assertEqual(r.rc, 0, r.err)
+                self.assertEqual(r.err, "")
+                self.assertTrue(r.out.startswith("Usage:"), r.out[:80])
+                # Every setting and every exit code is in it.
+                for word in ("loop.py --help", "Config:", "LLM_CONTEXT_WINDOW", "TENANT", "RESUME",
+                             "Exit:", "0 the model gave a final answer"):
+                    self.assertIn(word, r.out)
+                self.assertEqual(r.requests, [])
+                self.assertEqual(r.records, {})
+
+    def test_help_among_other_words_is_a_request(self):
+        r = self.run_loop("answer", "what does --help do")
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(len(r.requests), 1)
 
 
 class TestTools(LoopTest):
@@ -954,83 +1058,6 @@ class TestRules(PolicyTest):
         self.assertIn("(refused by policy: rule 2)", r.err)
 
 
-class TestPathRules(PolicyTest):
-    """14. A path rule matches the file a call would touch, however its path
-    is spelled. The example policy asks before writing under src."""
-
-    def test_example_policy(self):
-        r = self.run_loop("path_rule", env={"POLICY_FILE": str(EXAMPLE_POLICY)})
-        self.assertEqual(r.rc, 0, r.err)
-        refused = [l for l in r.err.splitlines() if l.startswith("x write_file")]
-        self.assertEqual(len(refused), 3, r.err)
-        self.assertTrue(all(l.endswith("(refused: no one to ask)") for l in refused))
-        self.assertIn('+ write_file {"path": "notes.txt"', r.err)
-        self.assertFalse((r.work / "src").exists())
-        self.assertTrue((r.work / "notes.txt").is_file())
-
-    def test_example_policy_yes(self):
-        r = self.run_loop("src_write", env={"POLICY_FILE": str(EXAMPLE_POLICY)}, tty=["y"])
-        self.assertIn('? write_file {"path": "src/a.py"', r.err)
-        self.assertEqual((r.work / "src" / "a.py").read_text(), "a")
-
-    def test_reports_policy_runs_commands_unasked_and_offers_no_search(self):
-        # The policy the README's example uses. No one is there to ask, and
-        # the command still runs.
-        r = self.run_loop("long_output", env={"POLICY_FILE": str(REPORTS_POLICY)})
-        self.assertEqual(r.rc, 0, r.err)
-        self.assertIn('+ run_command {"command": "seq 1 3000"}', r.err)
-        offered = [t["function"]["name"] for t in r.requests[0]["body"]["tools"]]
-        self.assertEqual(sorted(offered), ["ask_human", "edit_file", "read_file", "run_command", "write_file"])
-
-    def test_absolute_path_matches(self):
-        r = self.run_loop("src_write", env=self.policy(
-            {"tool": "write_file", "path": "src/*", "action": "refuse"},
-            {"tool": "write_file", "action": "run"}))
-        self.assertIn("(refused by policy: rule 1)", r.err)
-
-    def test_odd_paths_match(self):
-        # The rule sees the path the tool will use, so neither slips past.
-        r = self.run_loop("src_write_odd_paths", env=self.policy(
-            {"tool": "write_file", "path": "src/*.py", "action": "refuse"},
-            {"tool": "write_file", "action": "run"}))
-        self.assertEqual(r.err.count("(refused by policy: rule 1)"), 2, r.err)
-        self.assertFalse((r.work / "src").exists())
-
-    def test_path_outside_skips_the_path_rule(self):
-        # A path outside the working directory matches no path rule. The call
-        # falls through to the next rule, and the tool itself refuses it.
-        r = self.run_loop("path_outside", env=self.policy(
-            {"tool": "write_file", "path": "*", "action": "refuse"},
-            {"tool": "write_file", "action": "run"}))
-        self.assertIn('+ write_file {"path": "../outside.txt"', r.err)
-        self.assertIn("outside the working directory", tool_results(r, 1)[0]["content"])
-
-    def test_dangling_link_is_resolved(self):
-        # lib/a.py is a link to src/a.py, which does not exist yet. Writing
-        # through the link creates src/a.py, so a rule for src/* applies.
-        os.mkdir(Path(self.work) / "lib")
-        os.symlink("../src/a.py", Path(self.work) / "lib" / "a.py")
-        r = self.run_loop("lib_write", env=self.policy(
-            {"tool": "write_file", "path": "src/*", "action": "refuse"},
-            {"tool": "write_file", "action": "run"}))
-        self.assertIn("(refused by policy: rule 1)", r.err)
-
-    def test_path_through_a_link_matches(self):
-        # lib is a symbolic link to src, so lib/a.py is the file src/a.py.
-        os.mkdir(Path(self.work) / "src")
-        os.symlink("src", Path(self.work) / "lib")
-        r = self.run_loop("src_write", env=self.policy(
-            {"tool": "write_file", "path": "lib/*", "action": "refuse"},
-            {"tool": "write_file", "action": "run"}))
-        # The rule names lib, the call names src: the file is the same, but
-        # the rule matches the resolved path, src/a.py, so it does not apply.
-        self.assertIn("+ write_file", r.err)
-        r = self.run_loop("src_write", env=self.policy(
-            {"tool": "write_file", "path": "src/*", "action": "refuse"},
-            {"tool": "write_file", "action": "run"}))
-        self.assertIn("(refused by policy: rule 1)", r.err)
-
-
 class TestBrokenPolicy(PolicyTest):
     """15. A broken policy stops the loop at startup, with exit code 3 and the
     rule and what is wrong with it."""
@@ -1065,41 +1092,40 @@ class TestBrokenPolicy(PolicyTest):
     def test_tool_not_loaded(self):
         self.check('{"rules": [{"tool": "read_flie", "action": "run"}]}', "rule 1: there is no tool named 'read_flie'")
 
-    def test_path_not_text(self):
-        self.check('{"rules": [{"tool": "read_file", "path": 5, "action": "ask"}]}', "rule 1: the path must be text")
-
     def test_note_not_text(self):
         self.check('{"rules": [{"tool": "read_file", "note": ["x"], "action": "ask"}]}', "rule 1: the note must be text")
 
-    def test_path_on_a_tool_without_one(self):
-        self.check('{"rules": [{"tool": "run_command", "path": "src/*", "action": "ask"}]}',
-                   "rule 1: run_command has no path argument")
+    def test_a_rule_with_a_path(self):
+        # A rule could name a path up to stage 4. Dropping the field without
+        # a word would make the rule cover every call to its tool.
+        self.check('{"rules": [{"tool": "write_file", "path": "src/*", "action": "ask"}]}',
+                   'rule 1: a rule can no longer have a "path". From this stage on a rule is about a tool')
 
 
-class TestStepLimit(LoopTest):
-    """16. The step limit: the loop stops after that many calls to the model.
-    These tests set it for one run with MAX_STEPS. Group 26 covers the limit
+class TestIterationLimit(LoopTest):
+    """16. The iteration limit: the loop stops after that many passes.
+    These tests set it for one run with MAX_ITERATIONS. Group 26 covers the limit
     a policy file sets."""
 
     def test_limit_reached(self):
-        r = self.run_loop("normal", env={"MAX_STEPS": "2"})
+        r = self.run_loop("normal", env={"MAX_ITERATIONS": "2"})
         self.assertEqual(r.rc, 4, r.err)
-        self.assertIn("stopped: the step limit of 2 calls to the model was reached", r.err)
+        self.assertIn("stopped: the iteration limit of 2 was reached", r.err)
         self.assertEqual(len(r.requests), 2)
         self.assertEqual(r.out, "")
 
     def test_limit_not_reached(self):
-        self.assertEqual(self.run_loop("normal", env={"MAX_STEPS": "3"}).rc, 0)
+        self.assertEqual(self.run_loop("normal", env={"MAX_ITERATIONS": "3"}).rc, 0)
 
     def test_empty_reply_counts(self):
-        r = self.run_loop("empty_once", env={"MAX_STEPS": "1"})
+        r = self.run_loop("empty_once", env={"MAX_ITERATIONS": "1"})
         self.assertEqual(r.rc, 4, r.err)
 
     def test_bad_values(self):
         for value in ("0", "-1", "ten", "2.5", "\u00b2"):
-            r = self.run_loop("answer", env={"MAX_STEPS": value})
+            r = self.run_loop("answer", env={"MAX_ITERATIONS": value})
             self.assertEqual(r.rc, 2, value)
-            self.assertIn("MAX_STEPS must be a whole number greater than 0", r.err)
+            self.assertIn("MAX_ITERATIONS must be a whole number greater than 0", r.err)
 
 
 def run_tool_on_terminal(work, name, args, typed):
@@ -1146,6 +1172,17 @@ class TestAskHuman(LoopTest):
         r = self.run_loop("ask_human", env={"POLICY_FILE": str(POLICY)}, tty=["blue"])
         self.assertEqual(r.rc, 0, r.err)
         self.assertEqual(tool_results(r, 1)[0]["content"], "exit 0\nblue")
+
+
+def running(pid):
+    """True if a process with this id is still at work. One that has ended
+    and waits to be collected (a "zombie", state Z) is not."""
+    try:
+        # The third field of /proc/<pid>/stat is the state, after the name
+        # in brackets.
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
 
 
 def events_of(r, kind):
@@ -1198,12 +1235,12 @@ class TestRecord(PolicyTest):
 
     def test_first_event(self):
         first = self.r.record[0]
-        self.assertEqual(first["format"], 2)
+        self.assertEqual(first["format"], 3)
         self.assertEqual(first["tenant"], "test")
         self.assertEqual(first["request"], "Do the work")
         self.assertEqual(first["model"], "fake")
         self.assertEqual(first["reasoning_effort"], "none")
-        self.assertEqual(first["max_steps"], 50)
+        self.assertEqual(first["max_iterations"], 50)
         self.assertEqual(first["policy"], {"rules": list(MIXED_POLICY)})
         # The offered tools: read_file is only ever refused, so it is left out.
         self.assertEqual(sorted(t["function"]["name"] for t in first["tools"]), ["run_command", "write_file"])
@@ -1248,7 +1285,7 @@ class TestRecord(PolicyTest):
 
     def test_replies(self):
         replies = events_of(self.r, "model_reply")
-        self.assertEqual([e["step"] for e in replies], [1, 2, 3, 4])
+        self.assertEqual([e["iteration"] for e in replies], [1, 2, 3, 4])
         # The whole response is kept, token counts included.
         self.assertEqual(replies[0]["response"]["usage"], fake_llm.USAGE)
         self.assertEqual(replies[0]["response"]["choices"][0]["finish_reason"], "tool_calls")
@@ -1306,7 +1343,7 @@ class TestRebuild(LoopTest):
         self.assertEqual(r.record[0]["tools"], [])
 
     def test_step_limit(self):
-        self.check("normal", env={"MAX_STEPS": "2"})
+        self.check("normal", env={"MAX_ITERATIONS": "2"})
 
 
 class TestRecordOnDisk(LoopTest):
@@ -1417,8 +1454,8 @@ class TestEndings(LoopTest):
         self.assertEqual(self.ending(r), ("two empty replies", 1, "the model sent two empty replies in a row"))
 
     def test_step_limit(self):
-        r = self.run_loop("normal", env={"MAX_STEPS": "2"})
-        self.assertEqual(self.ending(r), ("step limit", 4, "stopped: the step limit of 2 calls to the model was reached"))
+        r = self.run_loop("normal", env={"MAX_ITERATIONS": "2"})
+        self.assertEqual(self.ending(r), ("iteration limit", 4, "stopped: the iteration limit of 2 was reached"))
 
     def test_loop_fault(self):
         r = self.run_loop("too_deep")
@@ -1544,7 +1581,7 @@ class TestStateDirectory(LoopTest):
         bad_policy = os.path.join(self.work, "policy.json")
         Path(bad_policy).write_text("not json")
         for env, rc in (({"POLICY_FILE": bad_policy}, 3), ({"TOOLS_DIR": "/no/such/tools"}, 3),
-                        ({"MAX_STEPS": "0"}, 2), ({"TENANT": ""}, 2)):
+                        ({"MAX_ITERATIONS": "0"}, 2), ({"TENANT": ""}, 2)):
             r = self.run_loop("answer", env={"STATE_DIR": state, **env})
             self.assertEqual(r.rc, rc, r.err)
             self.assertEqual(os.listdir(state), [], env)
@@ -1568,7 +1605,7 @@ class TestRecordCannotBeWritten(LoopTest):
         # The run ends at the step limit, which is exit code 4. Here the
         # record has room for every line but the last, run_ended. A run that
         # cannot record its ending exits with 5, whatever the ending was.
-        env = {"MAX_STEPS": "2"}
+        env = {"MAX_ITERATIONS": "2"}
         limit = self.record_size_after("normal", -1, env) + 5
         r = self.run_loop("normal", env=env, file_limit=limit)
         self.assertEqual(r.rc, 5, r.err)
@@ -1629,7 +1666,8 @@ class TestTenant(LoopTest):
         state = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, state, ignore_errors=True)
         first = self.run_loop("answer", env={"STATE_DIR": state, "TENANT": "acme"})
-        self.assertIn(f'loop.py: new tenant "acme": created {state}/tenants/acme\n', first.err)
+        work = os.path.realpath(os.path.join(self.top, "tenants", "acme"))
+        self.assertIn(f'loop.py: new tenant "acme": created {state}/tenants/acme and {work}\n', first.err)
         second = self.run_loop("answer", env={"STATE_DIR": state, "TENANT": "acme"})
         self.assertNotIn("new tenant", second.err)
         other = self.run_loop("answer", env={"STATE_DIR": state, "TENANT": "other"})
@@ -1644,7 +1682,7 @@ class TestTenant(LoopTest):
         self.addCleanup(shutil.rmtree, state, ignore_errors=True)
         results = []
         threads = [threading.Thread(target=lambda: results.append(
-            run_loop(self.work, "answer", env={"STATE_DIR": state}))) for _ in range(8)]
+            run_loop(self.top, "answer", env={"STATE_DIR": state}))) for _ in range(8)]
         for t in threads:
             t.start()
         for t in threads:
@@ -1746,17 +1784,11 @@ class TestTwoLevels(PolicyTest):
         r = self.run_loop("answer", env=env)
         self.assertEqual([t["function"]["name"] for t in r.requests[0]["body"]["tools"]], ["write_file"])
 
-    def test_a_path_rule_does_not_settle_its_tool(self):
-        # A rule with a path leaves other paths to the rules after it.
-        r = self.run_loop("answer", env=self.policy({"tool": "write_file", "path": "src/*", "action": "refuse"},
-                                                    {"tool": "write_file", "action": "run"}))
-        self.assertEqual([t["function"]["name"] for t in r.requests[0]["body"]["tools"]], ["write_file"])
-
     def test_startup_line(self):
         env = self.policy(*self.RUN_ALL)
-        path = self.tenant_policy("test", {"max_steps": 20, "rules": [{"tool": "run_command", "action": "refuse"}]})
+        path = self.tenant_policy("test", {"max_iterations": 20, "rules": [{"tool": "run_command", "action": "refuse"}]})
         r = self.run_loop("answer", env=env)
-        self.assertIn(f"loop.py: tenant policy: {path} (1 rule, max_steps 20)", r.err)
+        self.assertIn(f"loop.py: tenant policy: {path} (1 rule, max_iterations 20)", r.err)
         self.assertEqual(r.record[0]["tenant_policy_file"], path)
 
     def test_startup_line_without_a_limit(self):
@@ -1770,16 +1802,16 @@ class TestTwoLevels(PolicyTest):
         """Run with these step limits and return the one the loop used."""
         policy = {"rules": self.RUN_ALL}
         if project is not None:
-            policy["max_steps"] = project
+            policy["max_iterations"] = project
         (Path(self.scratch) / "policy.json").write_text(json.dumps(policy))
         env = {"POLICY_FILE": str(Path(self.scratch) / "policy.json")}
         if tenant is not None:
-            self.tenant_policy("test", {"max_steps": tenant})
+            self.tenant_policy("test", {"max_iterations": tenant})
         if setting is not None:
-            env["MAX_STEPS"] = setting
+            env["MAX_ITERATIONS"] = setting
         r = self.run_loop("answer", env=env)
         self.assertEqual(r.rc, 0, r.err)
-        return r.record[0]["max_steps"]
+        return r.record[0]["max_iterations"]
 
     def test_limit_defaults_to_50(self):
         self.assertEqual(self.limit_of(), 50)
@@ -1790,33 +1822,33 @@ class TestTwoLevels(PolicyTest):
     def test_tenant_limit_wins_over_the_project(self):
         self.assertEqual(self.limit_of(project=7, tenant=9), 9)
 
-    def test_max_steps_setting_overrides_both(self):
+    def test_max_iterations_setting_overrides_both(self):
         self.assertEqual(self.limit_of(project=7, tenant=9, setting="3"), 3)
         self.assertEqual(self.limit_of(project=7, tenant=9, setting="30"), 30)
 
-    def test_empty_max_steps_setting_is_not_set(self):
+    def test_empty_max_iterations_setting_is_not_set(self):
         self.assertEqual(self.limit_of(project=7, setting=""), 7)
 
     def test_policy_limit_stops_the_run(self):
         env = self.policy(*self.RUN_ALL)
-        self.tenant_policy("test", {"max_steps": 2})
+        self.tenant_policy("test", {"max_iterations": 2})
         r = self.run_loop("normal", env=env)
         self.assertEqual(r.rc, 4, r.err)
-        self.assertIn("stopped: the step limit of 2 calls to the model was reached", r.err)
+        self.assertIn("stopped: the iteration limit of 2 was reached", r.err)
         self.assertEqual(len(r.requests), 2)
 
     def test_tenant_file_with_only_a_limit(self):
         env = self.policy(*self.RUN_ALL)
-        self.tenant_policy("test", {"max_steps": 5})
+        self.tenant_policy("test", {"max_iterations": 5})
         r = self.run_loop("normal", env=env)
         self.assertEqual(r.rc, 0, r.err)
-        self.assertIn("(0 rules, max_steps 5)", r.err)
+        self.assertIn("(0 rules, max_iterations 5)", r.err)
 
     def test_broken_tenant_file_stops_the_loop(self):
         # The loop does not fall back to the project's policy alone.
         broken = ("{not json", "", "[]", '{"rules": {}}', '{"rules": null}', '{"rule": []}',
                   '{"rules": [{"tool": "no_such_tool", "action": "run"}]}',
-                  '{"max_steps": 0}', '{"max_steps": "5"}', '{"max_steps": true}', '{"max_steps": 2.5}')
+                  '{"max_iterations": 0}', '{"max_iterations": "5"}', '{"max_iterations": true}', '{"max_iterations": 2.5}')
         for text in broken:
             env = self.policy(*self.RUN_ALL)
             path = self.tenant_policy("test", text)
@@ -1846,10 +1878,10 @@ class TestTwoLevels(PolicyTest):
             self.assertEqual(r.records, {}, kind)
 
     def test_project_limit_holds_when_the_tenant_sets_none(self):
-        (Path(self.scratch) / "policy.json").write_text(json.dumps({"max_steps": 7, "rules": self.RUN_ALL}))
+        (Path(self.scratch) / "policy.json").write_text(json.dumps({"max_iterations": 7, "rules": self.RUN_ALL}))
         self.tenant_policy("test", {"rules": [{"tool": "run_command", "action": "ask"}]})
         r = self.run_loop("answer", env={"POLICY_FILE": str(Path(self.scratch) / "policy.json")})
-        self.assertEqual(r.record[0]["max_steps"], 7)
+        self.assertEqual(r.record[0]["max_iterations"], 7)
 
     def test_offered_tools_keep_their_order(self):
         # The tenant's rule names run_command first. The model is still
@@ -1866,11 +1898,12 @@ class TestTwoLevels(PolicyTest):
         r = self.run_loop("answer", env=self.policy(*self.RUN_ALL))
         self.assertEqual(sorted(r.record[0]), sorted([
             "seq", "time", "event", "format", "tenant", "run", "request", "model", "base_url",
-            "reasoning_effort", "max_steps", "tools", "policy_file", "tenant_policy_file",
-            "tenant_rules", "policy", "context_window", "results_share", "reply_share", "allocation", "summary_tokens", "summary_instruction", "output_dir"]))
+            "reasoning_effort", "max_iterations", "tools", "policy_file", "tenant_policy_file",
+            "tenant_rules", "policy", "context_window", "results_share", "reply_share", "allocation",
+            "summary_tokens", "summary_instruction", "output_dir", "tool_runs", "sandbox"]))
 
     def test_broken_project_file(self):
-        for text in ('{"max_steps": 5}', '{"rules": [], "max_steps": 0}', '{"rules": [], "limit": 5}'):
+        for text in ('{"max_iterations": 5}', '{"rules": [], "max_iterations": 0}', '{"rules": [], "limit": 5}'):
             path = Path(self.scratch) / "policy.json"
             path.write_text(text)
             r = self.run_loop("answer", env={"POLICY_FILE": str(path)})
@@ -1879,29 +1912,17 @@ class TestTwoLevels(PolicyTest):
 
     def test_shipped_project_policy_sets_50(self):
         r = self.run_loop("answer", env={"POLICY_FILE": str(POLICY)})
-        self.assertEqual(r.record[0]["max_steps"], 50)
-        self.assertEqual(json.loads(POLICY.read_text())["max_steps"], 50)
+        self.assertEqual(r.record[0]["max_iterations"], 50)
+        self.assertEqual(json.loads(POLICY.read_text())["max_iterations"], 50)
 
     def test_shipped_example_tenant(self):
-        # The tenant named example asks before a write under reports. With no
-        # terminal that write is refused. A write elsewhere runs under the
-        # project's rule, which is rule 4 once the tenant's two are in front.
+        # The tenant named example has a limit of its own and no rules, so
+        # the project's rules decide: both writes run.
         r = self.run_loop("reports_write", env={"POLICY_FILE": str(POLICY), "TENANT": "example"})
         self.assertEqual(r.rc, 0, r.err)
-        self.assertIn(f"loop.py: tenant policy: {EXAMPLE_TENANT_POLICY} (2 rules, max_steps 20)", r.err)
-        self.assertIn('x write_file {"path": "reports/q3.md", "content": "q3"}  (refused: no one to ask)', r.err)
-        self.assertFalse((Path(r.work) / "reports" / "q3.md").exists())
-        self.assertTrue((Path(r.work) / "notes.md").exists())
-        asked = [e for e in r.record if e["event"] == "approval_asked"]
-        started = [e for e in r.record if e["event"] == "tool_started"]
-        self.assertEqual([e["rule"] for e in asked], [1])
-        self.assertEqual([e["rule"] for e in started], [5])
-        self.assertEqual(r.record[0]["max_steps"], 20)
-
-    def test_shipped_example_tenant_with_a_yes(self):
-        r = self.run_loop("reports_write", env={"POLICY_FILE": str(POLICY), "TENANT": "example"}, tty=["y"])
-        self.assertEqual(r.rc, 0, r.err)
-        self.assertEqual((Path(r.work) / "reports" / "q3.md").read_text(), "q3")
+        self.assertIn(f"loop.py: tenant policy: {EXAMPLE_TENANT_POLICY} (0 rules, max_iterations 20)", r.err)
+        self.assertTrue((Path(r.work) / "reports" / "q3.md").exists())
+        self.assertEqual(r.record[0]["max_iterations"], 20)
 
     def test_other_tenants_get_the_shipped_project_policy(self):
         r = self.run_loop("reports_write", env={"POLICY_FILE": str(POLICY), "TENANT": "demo"})
@@ -1984,9 +2005,10 @@ class TestToolUser(LoopTest):
     def setUp(self):
         super().setUp()
         self.user = a_tool_user()
-        # The working directory belongs to the tool user, as /work does in
-        # the image.
+        # The tenant's working directory belongs to the tool user, as the
+        # loop makes it in the image, and any user can reach it.
         os.chown(self.work, self.user.pw_uid, self.user.pw_gid)
+        os.chmod(self.top, 0o755)
         # A state directory and a policy file that any user can find, as in
         # the container. What protects them is who they belong to.
         self.open = tempfile.mkdtemp()
@@ -2024,10 +2046,10 @@ class TestToolUser(LoopTest):
         tools = Path(self.open) / "tools"
         tools.mkdir(mode=0o755)
         probe = tools / "probe"
-        probe.write_text("""#!/bin/bash
-if [[ ${1:-} == --schema ]]; then
-    id -u > schema-ran-as
-    echo '{"type": "function", "function": {"name": "probe", "description": "A probe.", "parameters": {"type": "object", "properties": {}}}}'
+        probe.write_text(f"""#!/bin/bash
+if [[ ${{1:-}} == --schema ]]; then
+    id -u > {self.work}/schema-ran-as
+    echo '{{"type": "function", "function": {{"name": "probe", "description": "A probe.", "parameters": {{"type": "object", "properties": {{}}}}}}, "runs": {{"in": "container", "work": "none", "output": "none"}}}}'
     exit 0
 fi
 echo ok
@@ -2110,6 +2132,8 @@ echo ok
 
     def test_not_set_means_the_loops_own_user(self):
         env = {k: v for k, v in self.env.items() if k != "TOOL_USER"}
+        # The tenant's working directory then belongs to the loop's own user.
+        os.chown(self.work, 0, 0)
         r = self.run_loop("who_am_i", env=env)
         self.assertEqual(r.rc, 0, r.err)
         self.assertEqual(tool_results(r, 1)[0]["content"].split("\n")[1], "0")
@@ -2141,25 +2165,25 @@ class TestReset(unittest.TestCase):
         return sorted(os.listdir(self.volumes))
 
     def test_yes_deletes_both(self):
-        self.make("stage4", "loop-up-state", "ollama")
+        self.make("stage5", "loop-up-state", "ollama")
         r = self.reset(typed="y\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("  stage4   the model's working directory", r.stdout)
+        self.assertIn("  stage5   the working directory: every tenant's files", r.stdout)
         self.assertIn("  loop-up-state   the loop's state", r.stdout)
-        self.assertIn("deleted stage4\ndeleted loop-up-state\n", r.stdout)
+        self.assertIn("deleted stage5\ndeleted loop-up-state\n", r.stdout)
         # Any other volume is left alone.
         self.assertEqual(self.left(), ["ollama"])
 
     def test_anything_else_deletes_nothing(self):
         for typed in ("n\n", "\n", "yes\n", ""):
-            self.make("stage4", "loop-up-state")
+            self.make("stage5", "loop-up-state")
             r = self.reset(typed=typed)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("Nothing was deleted.", r.stdout)
-            self.assertEqual(self.left(), ["loop-up-state", "stage4"], repr(typed))
+            self.assertEqual(self.left(), ["loop-up-state", "stage5"], repr(typed))
 
     def test_dash_y_does_not_ask(self):
-        self.make("stage4", "loop-up-state")
+        self.make("stage5", "loop-up-state")
         r = self.reset("-y")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("Delete?", r.stdout + r.stderr)
@@ -2169,7 +2193,7 @@ class TestReset(unittest.TestCase):
         self.make("loop-up-state")
         r = self.reset("-y")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("stage4", r.stdout)
+        self.assertNotIn("stage5", r.stdout)
         self.assertEqual(self.left(), [])
 
     def test_nothing_to_reset(self):
@@ -2178,20 +2202,20 @@ class TestReset(unittest.TestCase):
         self.assertEqual(r.stdout, "Nothing to reset: neither volume exists.\n")
 
     def test_volume_in_use(self):
-        self.make("stage4", "loop-up-state")
-        r = self.reset("-y", busy="stage4")
+        self.make("stage5", "loop-up-state")
+        r = self.reset("-y", busy="stage5")
         self.assertEqual(r.returncode, 1)
         self.assertIn("volume is in use", r.stderr)
         self.assertIn("not everything was deleted", r.stderr)
         # The other volume was still deleted.
-        self.assertEqual(self.left(), ["stage4"])
+        self.assertEqual(self.left(), ["stage5"])
 
     def test_unknown_argument(self):
-        self.make("stage4")
+        self.make("stage5")
         r = self.reset("--all")
         self.assertEqual(r.returncode, 2)
         self.assertIn("usage: reset.sh [-y]", r.stderr)
-        self.assertEqual(self.left(), ["stage4"])
+        self.assertEqual(self.left(), ["stage5"])
 
     def test_no_docker(self):
         # A PATH that holds bash and nothing named docker.
@@ -2228,8 +2252,8 @@ class ViewTest(PolicyTest):
         return Path(r.record[0]["output_dir"])
 
 
-def turn_requests(r):
-    """The bodies of the requests for a turn, in order, and of the requests
+def main_requests(r):
+    """The bodies of the loop's main requests, in order, and of the requests
     for a summary. A request for a summary is the only kind with max_tokens."""
     bodies = [q["body"] for q in r.requests]
     return [b for b in bodies if "max_tokens" not in b], [b for b in bodies if "max_tokens" in b]
@@ -2603,7 +2627,7 @@ class TestResults(ViewTest):
         self.assertTrue(fourth.endswith("\n180"))
         # Nothing is left for the fifth. The model is told where it is.
         self.assertEqual(results["call_00005"],
-                         "exit 0\n[Not shown: this turn's results have used their allocation. "
+                         "exit 0\n[Not shown: this iteration's results have used their allocation. "
                          f"The whole output, 612 bytes: {out}/call_00005.out]")
 
     def test_every_call_ran_and_every_output_is_saved_whole(self):
@@ -2663,7 +2687,7 @@ class TestSummary(ViewTest):
 
     def run_long(self, scenario="long_run", **more):
         r = self.run_loop(scenario, env=self.settings(**more))
-        return r, *turn_requests(r)
+        return r, *main_requests(r)
 
     def test_a_long_run_finishes(self):
         r, turns, summaries = self.run_long()
@@ -2731,7 +2755,15 @@ class TestSummary(ViewTest):
     def test_it_is_recorded_as_a_call_to_the_model(self):
         r, turns, summaries = self.run_long()
         asked = events_of(r, "model_request")
-        self.assertEqual([e["step"] for e in asked], list(range(1, len(asked) + 1)))
+        # A request for a summary is not an iteration. The main requests
+        # count the iterations, and a summary's request carries the number
+        # of the iteration that needed it: the next main request's.
+        mains = [e for e in asked if e["purpose"] == "main"]
+        self.assertEqual([e["iteration"] for e in mains], list(range(1, len(mains) + 1)))
+        for n, e in enumerate(asked):
+            if e["purpose"] == "summary":
+                following = next(a for a in asked[n:] if a["purpose"] == "main")
+                self.assertEqual(e["iteration"], following["iteration"])
         self.assertEqual(len([e for e in asked if e["purpose"] == "summary"]), len(summaries))
         replies = [e for e in events_of(r, "model_reply") if e["purpose"] == "summary"]
         self.assertEqual(len(replies), len(summaries))
@@ -2758,14 +2790,20 @@ class TestSummary(ViewTest):
         last = events_of(r, "summary_added")[0]["calls"][1]
         self.assertIn(f"loop.py: summary: the steps up to {last} are now shown as a summary", r.err)
 
-    def test_a_summary_counts_toward_the_step_limit(self):
-        r, turns, summaries = self.run_long()
-        first_summary = next(e["step"] for e in events_of(r, "model_request") if e["purpose"] == "summary")
-        # Allow one call fewer than the summary needs. The run ends there.
-        r = self.run_loop("long_run", env={**self.settings(), "MAX_STEPS": str(first_summary - 1)})
+    def test_a_summary_is_not_counted_toward_the_iteration_limit(self):
+        r, mains, summaries = self.run_long()
+        self.assertGreater(len(summaries), 0)
+        # Allow exactly as many iterations as the run's main requests. The
+        # summaries come on top, and the run still finishes.
+        r = self.run_loop("long_run", env={**self.settings(), "MAX_ITERATIONS": str(len(mains))})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(len(r.requests), len(mains) + len(summaries))
+        # One iteration fewer, and the run stops at the limit, having sent
+        # that many main requests.
+        r = self.run_loop("long_run", env={**self.settings(), "MAX_ITERATIONS": str(len(mains) - 1)})
         self.assertEqual(r.rc, 4, r.err)
-        self.assertEqual(len(r.requests), first_summary - 1)
-        self.assertEqual(r.record[-1]["reason"], "step limit")
+        self.assertEqual(r.record[-1]["reason"], "iteration limit")
+        self.assertEqual(len(main_requests(r)[0]), len(mains) - 1)
 
     def test_a_summary_that_fails_twice_ends_the_run(self):
         r, turns, summaries = self.run_long("summary_empty_twice")
@@ -2831,7 +2869,7 @@ class TestSizes(ViewTest):
         first = events_of(r, "model_request")[0]
         self.assertEqual(first["bytes"], len(json.dumps(r.requests[0]["body"])))
         self.assertEqual((first["static"], first["history"]), (first["bytes"], 0))
-        self.assertEqual(first["purpose"], "turn")
+        self.assertEqual(first["purpose"], "main")
 
     def test_every_request_records_its_size(self):
         r = self.run_loop("normal", env=self.env(tools=("write_file", "run_command")))
@@ -2853,11 +2891,11 @@ class TestSizes(ViewTest):
         r = self.run_loop("long_run_measured", env=self.env(window=5000))
         self.assertEqual(r.rc, 0, r.err)
         first = events_of(r, "model_reply")[0]["response"]["usage"]["prompt_tokens"]
-        self.assertEqual({e["static"] for e in events_of(r, "model_request")[1:] if e["purpose"] == "turn"}, {first})
+        self.assertEqual({e["static"] for e in events_of(r, "model_request")[1:] if e["purpose"] == "main"}, {first})
 
     def test_the_historys_allocation_is_what_the_other_parts_leave(self):
         r = self.run_loop("long_run_measured", env=self.env(window=5000))
-        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "turn"]
+        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "main"]
         # The first request has no results waiting, so their allocation is
         # the history's too.
         self.assertEqual(asked[0]["allocation"], 5000 - 1250 - asked[0]["static"])
@@ -2871,7 +2909,7 @@ class TestSizes(ViewTest):
         for before, reply, asked in zip(events, events[1:], events[2:]):
             if [e["event"] for e in (before, reply, asked)] != ["model_request", "model_reply", "model_request"]:
                 continue
-            if "turn" != before["purpose"] or "turn" != asked["purpose"]:
+            if "main" != before["purpose"] or "main" != asked["purpose"]:
                 continue
             usage = reply["response"]["usage"]
             self.assertEqual(asked["history"], usage["prompt_tokens"] + usage["completion_tokens"] - asked["static"])
@@ -2884,15 +2922,15 @@ class TestSizes(ViewTest):
         added, asked = r.record[at], r.record[at + 1]
         self.assertEqual(asked["event"], "model_request")
         summary_reply = r.record[at - 1]["response"]["usage"]["completion_tokens"]
-        newest_reply = [e for e in r.record[:at] if e["event"] == "model_reply" and e["purpose"] == "turn"][-1]
+        newest_reply = [e for e in r.record[:at] if e["event"] == "model_reply" and e["purpose"] == "main"][-1]
         own_line = len(added["message"]["content"].split("\n", 1)[0]) + 1
         self.assertEqual(asked["history"],
                          summary_reply + own_line + newest_reply["response"]["usage"]["completion_tokens"])
 
     def test_no_request_is_sent_with_the_history_over_its_allocation(self):
         r = self.run_loop("long_run_measured", env=self.env(window=5000))
-        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "turn"]
-        replies = [e for e in events_of(r, "model_reply") if e["purpose"] == "turn"]
+        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "main"]
+        replies = [e for e in events_of(r, "model_reply") if e["purpose"] == "main"]
         self.assertTrue(events_of(r, "summary_added"))
         for request, reply in zip(asked, replies):
             self.assertLessEqual(request["history"], request["allocation"])
@@ -2912,14 +2950,14 @@ class TestSizes(ViewTest):
         for request, reply in zip(asked, replies):
             truth = reply["response"]["usage"]["prompt_tokens"]
             if request["purpose"] == "summary":
-                self.assertGreaterEqual(request["estimate"], truth, request["step"])
+                self.assertGreaterEqual(request["estimate"], truth, request["iteration"])
             else:
-                self.assertGreaterEqual(request["static"] + request["history"] + 1250, truth, request["step"])
+                self.assertGreaterEqual(request["static"] + request["history"] + 1250, truth, request["iteration"])
 
     def test_a_summarys_request_is_sized_from_the_last_request_and_the_instruction(self):
         r = self.run_loop("long_run_measured", env=self.env(window=5000))
         at = [n for n, e in enumerate(r.record) if e["event"] == "model_request" and e["purpose"] == "summary"][0]
-        last_turn = [e for e in r.record[:at] if e["event"] == "model_reply" and e["purpose"] == "turn"][-1]
+        last_turn = [e for e in r.record[:at] if e["event"] == "model_reply" and e["purpose"] == "main"][-1]
         asking = {"role": "user", "content": r.record[0]["summary_instruction"].strip()}
         self.assertEqual(r.record[at]["estimate"],
                          last_turn["response"]["usage"]["prompt_tokens"] + len(json.dumps(asking)))
@@ -2964,7 +3002,7 @@ class TestSizes(ViewTest):
         r = self.run_loop("cut_off_then_summary", env=self.env(window=5000))
         self.assertEqual((r.rc, r.out), (0, "Done.\n"), r.err)
         added = events_of(r, "summary_added")[0]
-        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "turn"][-1]
+        asked = [e for e in events_of(r, "model_request") if e["purpose"] == "main"][-1]
         own_line = len(added["message"]["content"].split("\n", 1)[0]) + 1
         note = len(json.dumps(events_of(r, "message_added")[0]["message"]))
         result = len(json.dumps(events_of(r, "tool_result")[1]["message"]))
@@ -3279,6 +3317,1706 @@ class TestSearch(LoopTest):
     def test_in_the_shipped_policy_it_runs_without_asking(self):
         rules = json.loads(POLICY.read_text())["rules"]
         self.assertIn({"tool": "search", "action": "run"}, rules)
+
+
+# ---------------------------------------------------------------- stage 5
+
+
+class TestWhereAToolRuns(LoopTest):
+    """42. Each tool says in its description where it runs and what it is
+    given. The loop reads that and takes it out before the description goes
+    to the model. A tool that does not say stops the loop."""
+
+    SAID = {"read_file": ("container", "read", "read"), "search": ("container", "read", "read"),
+            "write_file": ("container", "write", "none"), "edit_file": ("container", "write", "none"),
+            "run_command": ("container", "write", "read"), "ask_human": ("loop", "none", "none")}
+
+    def test_what_the_six_tools_say(self):
+        for name, (where, work, output) in self.SAID.items():
+            proc = subprocess.run([str(TOOLS / name), "--schema"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(json.loads(proc.stdout)["runs"], {"in": where, "work": work, "output": output}, name)
+
+    def test_the_model_is_not_sent_it(self):
+        r = self.run_loop("answer")
+        self.assertEqual(r.rc, 0, r.err)
+        for tool in r.requests[0]["body"]["tools"]:
+            self.assertEqual(sorted(tool), ["function", "type"])
+        self.assertNotIn('"runs"', json.dumps(r.record[0]["tools"]))
+
+    def test_the_record_holds_what_each_offered_tool_said(self):
+        r = self.run_loop("answer")
+        self.assertEqual(r.record[0]["tool_runs"],
+                         {name: dict(zip(("in", "work", "output"), said)) for name, said in self.SAID.items()})
+
+    def load(self, runs):
+        tools = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tools, ignore_errors=True)
+        desc = {"type": "function", "function": {"name": "odd", "description": "d", "parameters": {"type": "object"}}}
+        if runs is not None:
+            desc["runs"] = runs
+        odd = tools / "odd"
+        odd.write_text(f"#!/usr/bin/env bash\necho '{json.dumps(desc)}'\n")
+        odd.chmod(0o755)
+        return self.run_loop("answer", env={"TOOLS_DIR": str(tools)})
+
+    def test_a_tool_that_does_not_say_stops_the_loop(self):
+        r = self.load(None)
+        self.assertEqual(r.rc, 3, r.err)
+        self.assertIn("tool odd could not be loaded: it does not say where it runs", r.err)
+        self.assertEqual(r.requests, [])
+        self.assertEqual(r.records, {})
+
+    def test_a_value_the_loop_does_not_know_stops_the_loop(self):
+        for runs, said in (({"in": "host", "work": "read", "output": "read"}, '"in" as one of container, loop'),
+                           ({"in": "container", "work": "all", "output": "read"}, '"work" as one of read, write, none'),
+                           ({"in": "container", "work": "read", "output": "write"}, '"output" as one of read, none'),
+                           ({"in": "container", "work": "read"}, '"output" as one of read, none'),
+                           ({"in": ["container"], "work": "read", "output": "read"}, '"in" as one of'),
+                           ("container", "it does not say where it runs")):
+            r = self.load(runs)
+            self.assertEqual(r.rc, 3, runs)
+            self.assertIn(said, r.err)
+
+    def test_a_part_the_loop_does_not_know_stops_the_loop(self):
+        r = self.load({"in": "container", "work": "read", "output": "read", "network": "yes"})
+        self.assertEqual(r.rc, 3, r.err)
+        self.assertIn("'network' is not a part of \"runs\"", r.err)
+
+
+class TestTenantWorkingDirectory(LoopTest):
+    """43. Each tenant has a working directory of its own, tenants/<tenant>
+    inside the directory the loop is started in."""
+
+    def test_a_tenants_tools_work_in_its_own_directory(self):
+        r = self.run_loop("normal", env={"TENANT": "acme"})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertTrue((Path(self.top) / "tenants" / "acme" / "fib.py").is_file())
+        self.assertEqual(sorted(os.listdir(self.top)), ["tenants"])
+        self.assertEqual(os.listdir(self.work), [], "another tenant's directory is untouched")
+        self.assertEqual(r.record[0]["sandbox"]["work_dir"], os.path.realpath(Path(self.top) / "tenants" / "acme"))
+
+    def test_two_tenants_do_not_see_each_others_files(self):
+        script = [command("echo mine > note.txt; ls"), answers("Done.")]
+        one = self.run_loop(script, env={"TENANT": "one"})
+        two = self.run_loop(script, env={"TENANT": "two"})
+        self.assertEqual(tool_results(one, 1)[0]["content"], "exit 0\nnote.txt")
+        self.assertEqual(tool_results(two, 1)[0]["content"], "exit 0\nnote.txt")
+        self.assertEqual(sorted(os.listdir(Path(self.top) / "tenants")), ["one", "test", "two"])
+
+    def test_a_file_at_the_top_is_in_no_tenants_directory(self):
+        # A file left by stage 4, which used the top of the volume.
+        (Path(self.top) / "old.txt").write_text("from stage 4\n")
+        r = self.run_loop([command("ls"), answers("Done.")])
+        self.assertEqual(tool_results(r, 1)[0]["content"], "exit 0\n")
+
+    def test_a_working_directory_made_later_is_announced(self):
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, ignore_errors=True)
+        self.run_loop("answer", env={"STATE_DIR": state, "TENANT": "acme"})
+        shutil.rmtree(Path(self.top) / "tenants" / "acme")
+        r = self.run_loop("answer", env={"STATE_DIR": state, "TENANT": "acme"})
+        work = os.path.realpath(Path(self.top) / "tenants" / "acme")
+        self.assertIn(f'loop.py: tenant "acme": created its working directory {work}\n', r.err)
+        self.assertNotIn("new tenant", r.err)
+
+    def test_tenants_must_be_a_real_directory(self):
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        shutil.rmtree(Path(self.top) / "tenants")
+        os.symlink(elsewhere, Path(self.top) / "tenants")
+        r = self.run_loop("answer")
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn("is not a directory of the loop's own", r.err)
+        self.assertEqual(os.listdir(elsewhere), [], "nothing was made where the link led")
+        self.assertEqual(r.records, {})
+
+    def test_a_tenants_directory_must_be_a_real_directory(self):
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        os.rmdir(self.work)
+        os.symlink(elsewhere, self.work)
+        r = self.run_loop("normal")
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn("does not belong to", r.err)
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_settings_given_as_relative_paths_still_work(self):
+        # The loop changes directory at startup. A path given relative to
+        # where it was started must still mean the same place.
+        os.mkdir(Path(self.top) / "st")
+        shutil.copy(POLICY, Path(self.top) / "p.json")
+        shutil.copy(INSTRUCTION, Path(self.top) / "summary-instruction.txt")
+        r = self.run_loop("normal", env={"STATE_DIR": "st", "POLICY_FILE": "p.json"},
+                          tty=["y"])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertTrue(list((Path(self.top) / "st").glob("tenants/test/runs/*/record.jsonl")))
+
+
+class TestLimits(ViewTest):
+    """44. Every call has a time limit and a ceiling on what it may print.
+    Both are the loop's own, so they hold wherever the tool runs. They are
+    policy values, as the limits Docker applies are."""
+
+    def test_a_call_past_its_time_limit_is_stopped(self):
+        started = time.monotonic()
+        r = self.run_loop([command("echo before; sleep 30; echo after"), answers("Done.")],
+                          env=self.env(tool_seconds=1))
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertLess(time.monotonic() - started, 15)
+        result = events_of(r, "tool_result")[0]
+        self.assertEqual((result["stopped"], result["exit_code"]), ("time limit", None))
+        self.assertEqual(result["message"]["content"],
+                         "stopped: the call ran longer than the time limit of 1 second. "
+                         "What it printed up to then follows.\nbefore")
+        self.assertIn("loop.py: call_00001 stopped: time limit\n", r.err)
+        self.assertEqual((self.output(r) / "call_00001.out").read_text(), "before\n")
+        # The model is told, and the run goes on.
+        self.assertEqual(tool_results(r, 1)[0]["content"], result["message"]["content"])
+
+    def test_a_call_that_ends_in_time_is_not_stopped(self):
+        r = self.run_loop([command("echo quick"), answers("Done.")], env=self.env(tool_seconds=5))
+        result = events_of(r, "tool_result")[0]
+        self.assertEqual((result["stopped"], result["exit_code"], result["message"]["content"]),
+                         (None, 0, "exit 0\nquick"))
+
+    def test_a_process_left_in_the_background_does_not_hold_the_loop_past_the_limit(self):
+        started = time.monotonic()
+        r = self.run_loop([command("sleep 30 & echo started"), answers("Done.")], env=self.env(tool_seconds=2))
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(events_of(r, "tool_result")[0]["stopped"], "time limit")
+
+    def test_a_call_that_reaches_the_ceiling_on_its_output_is_stopped(self):
+        started = time.monotonic()
+        r = self.run_loop([command("yes 0123456789"), answers("Done.")], env=self.env(output_bytes=5000))
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertLess(time.monotonic() - started, 15)
+        result = events_of(r, "tool_result")[0]
+        self.assertEqual((result["stopped"], result["exit_code"]), ("output limit", None))
+        saved = (self.output(r) / "call_00001.out").read_bytes()
+        # Everything the tool printed up to then is in the file, whole: the
+        # ceiling ended the call and cut nothing.
+        self.assertGreaterEqual(len(saved), 5000)
+        self.assertEqual(len(saved), result["bytes"])
+        self.assertEqual(saved[:22], b"0123456789\n0123456789\n")
+        first_line = result["message"]["content"].split("\n")[0]
+        self.assertEqual(first_line, f"stopped: the call printed {len(saved)} bytes, which reached the ceiling of "
+                                     f"5000 bytes on one call's saved output. All of it is saved. Its start and "
+                                     f"its end follow.")
+        self.assertIn("loop.py: call_00001 stopped: output limit\n", r.err)
+
+    def test_the_output_of_a_stopped_call_shares_the_allocation_like_any_other(self):
+        r = self.run_loop([command("yes 0123456789"), answers("Done.")], env=self.env(window=8000, output_bytes=50000))
+        content = events_of(r, "tool_result")[0]["message"]["content"]
+        self.assertIn(f"bytes left out. The whole output: {self.output(r)}/call_00001.out ...]", content)
+        self.assertLess(len(content), 2000 + 400)
+
+    def test_ask_human_has_no_time_limit(self):
+        def slowly():
+            time.sleep(2.5)
+            return "blue"
+        r = self.run_loop("ask_human", env=self.env(tools=("ask_human",), tool_seconds=1), tty=[slowly])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(tool_results(r, 1)[0]["content"], "exit 0\nblue")
+
+    def limits(self, project=None, tenant=None):
+        policy = {"rules": [{"tool": "run_command", "action": "run"}], **(project or {})}
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(json.dumps(policy))
+        if tenant is not None:
+            self.tenant_policy("test", tenant)
+        r = self.run_loop("answer", env={"POLICY_FILE": str(path)})
+        self.assertEqual(r.rc, 0, r.err)
+        return r.record[0]["sandbox"]
+
+    NAMES = ("tool_seconds", "output_bytes", "tool_memory_mb", "tool_cpus", "tool_processes")
+
+    def test_defaults(self):
+        sandbox = self.limits()
+        self.assertEqual([sandbox[n] for n in self.NAMES], [120, 16 * 1024 * 1024, 512, 1, 256])
+
+    def test_the_project_sets_them_and_a_tenant_overrides_one(self):
+        sandbox = self.limits({"tool_seconds": 30, "tool_memory_mb": 256, "tool_cpus": 0.5},
+                              {"tool_seconds": 10, "tool_processes": 64})
+        self.assertEqual([sandbox[n] for n in self.NAMES], [10, 16 * 1024 * 1024, 256, 0.5, 64])
+
+    def test_null_turns_a_limit_off(self):
+        sandbox = self.limits({"tool_memory_mb": None, "tool_cpus": None, "tool_processes": None})
+        self.assertEqual([sandbox[n] for n in self.NAMES[2:]], [None, None, None])
+        # A tenant's null wins over the project's number.
+        sandbox = self.limits({"tool_memory_mb": 256}, {"tool_memory_mb": None})
+        self.assertIsNone(sandbox["tool_memory_mb"])
+
+    def test_beside_the_loop_no_docker_limit_is_recorded_as_applied(self):
+        sandbox = self.limits()
+        self.assertEqual(sandbox["runner"], None)
+        self.assertEqual(sandbox["applied"], {"tool_memory_mb": False, "tool_cpus": False, "tool_processes": False})
+        self.assertEqual([sandbox[k] for k in ("image", "work_volume", "state_volume", "docker_version")], [None] * 4)
+
+    def test_a_broken_limit_stops_the_loop(self):
+        for name, value, said in (("tool_seconds", 0, "a whole number greater than 0"),
+                                  ("tool_seconds", None, "a whole number greater than 0"),
+                                  ("tool_seconds", 1.5, "a whole number greater than 0"),
+                                  ("tool_seconds", 10 ** 20, "a whole number greater than 0, and no more than 31536000"),
+                                  ("output_bytes", 10 ** 400, "a whole number greater than 0"),
+                                  ("output_bytes", "16MB", "a whole number greater than 0"),
+                                  ("output_bytes", None, "a whole number greater than 0"),
+                                  ("tool_memory_mb", 0, "a whole number greater than 0, or null for no limit"),
+                                  ("tool_memory_mb", True, "a whole number greater than 0, or null for no limit"),
+                                  ("tool_cpus", 0, "a number greater than 0, or null for no limit"),
+                                  ("tool_cpus", "2", "a number greater than 0, or null for no limit"),
+                                  ("tool_processes", -1, "a whole number greater than 0, or null for no limit")):
+            path = Path(self.scratch) / "policy.json"
+            path.write_text(json.dumps({"rules": [], name: value}))
+            r = self.run_loop("answer", env={"POLICY_FILE": str(path)})
+            self.assertEqual(r.rc, 3, (name, value))
+            self.assertIn(f"{name} must be {said}", r.err)
+
+
+class TestIterationsRenamed(PolicyTest):
+    """45. The limit on a run's length is max_iterations. The names an
+    earlier stage used are refused with a message that says so."""
+
+    def test_max_steps_in_a_policy_file(self):
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(json.dumps({"max_steps": 5, "rules": []}))
+        r = self.run_loop("answer", env={"POLICY_FILE": str(path)})
+        self.assertEqual(r.rc, 3, r.err)
+        self.assertIn('"max_steps" is now "max_iterations"', r.err)
+
+    def test_the_max_steps_setting(self):
+        r = self.run_loop("answer", env={"MAX_STEPS": "5"})
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn("MAX_STEPS is now MAX_ITERATIONS", r.err)
+        self.assertEqual(r.records, {})
+
+    def test_every_main_request_is_numbered_from_1(self):
+        r = self.run_loop("normal")
+        self.assertEqual([(e["iteration"], e["purpose"]) for e in events_of(r, "model_request")],
+                         [(1, "main"), (2, "main"), (3, "main")])
+
+
+class ResumeTest(ViewTest):
+    """A ViewTest with ways to stop a run at a chosen point and carry on."""
+
+    def record_path(self):
+        (path,) = Path(self.state).glob("tenants/*/runs/*/record.jsonl")
+        return path
+
+    def run_id(self):
+        return self.record_path().parent.name
+
+    def cut_record_after(self, wanted, nth=1):
+        """Cut the record off after the nth event for which wanted(event) is
+        true, as a loop killed just after writing that line would leave it.
+        The saved files of calls the loop had not reached by then are
+        removed too. Returns the events kept."""
+        path = self.record_path()
+        lines = path.read_text().splitlines(keepends=True)
+        seen = 0
+        for n, line in enumerate(lines):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue  # a cut-short line a test put there
+            if wanted(event):
+                seen += 1
+                if seen == nth:
+                    path.write_text("".join(lines[:n + 1]))
+                    kept = read_record("".join(lines[:n + 1]))
+                    self.forget_files_after(kept)
+                    return kept
+        self.fail("the record has no such event")
+
+    def forget_files_after(self, kept):
+        """Remove the saved files a loop stopped after these events could
+        not have written yet: both files of a call no kept reply holds, and
+        the .out file of a call nothing was decided about."""
+        replied = {c["id"] for e in kept if e["event"] == "model_reply" and e["message"]
+                   for c in e["message"].get("tool_calls", [])}
+        decided = {e["call_id"] for e in kept if "call_id" in e}
+        for saved in (path for path in self.record_path().parent.glob("output/call_*")):
+            call_id = saved.name.split(".")[0]
+            if call_id not in replied or (saved.suffix == ".out" and call_id not in decided):
+                saved.unlink()
+
+    def resume(self, scenario, env=None, **kw):
+        return self.run_loop(scenario, env={**(env or self.env()), "RESUME": self.run_id()}, **kw)
+
+
+class TestResume(ResumeTest):
+    """46. A run that stopped before its final answer can be carried on.
+    RESUME names it, and the loop goes on from its record."""
+
+    def test_a_run_stopped_at_the_iteration_limit_carries_on(self):
+        env = self.env(tools=("write_file", "run_command"))
+        first = self.run_loop("normal", env={**env, "MAX_ITERATIONS": "1"})
+        self.assertEqual(first.rc, 4, first.err)
+        self.assertIn(f"loop.py: to carry on: RESUME={self.run_id()}\n", first.err)
+        r = self.resume(fake_llm.SCENARIOS["normal"][1:], env=env)
+        self.assertEqual((r.rc, r.out), (0, "fib.py prints: 0 1 1 2 3 5 8 13 21 34\n"), r.err)
+        self.assertEqual(len(r.records), 1, "the run keeps its record")
+        self.assertEqual(kinds(r), ["run_started", "model_request", "model_reply", "tool_started", "tool_result",
+                                    "run_ended", "run_resumed", "model_request", "model_reply", "tool_started",
+                                    "tool_result", "model_request", "model_reply", "run_ended"])
+        self.assertEqual([e["seq"] for e in r.record], list(range(1, len(r.record) + 1)))
+        self.assertIn(f"loop.py: carrying on with run {self.run_id()}, which stopped with: iteration limit\n", r.err)
+        self.assertIn(f"loop.py: record: {self.record_path()}\n", r.err)
+        # The file the first start wrote is there for the second.
+        self.assertEqual(tool_results(r, 1)[0]["content"], "exit 0\n0 1 1 2 3 5 8 13 21 34")
+
+    def test_what_run_resumed_records(self):
+        env = self.env()
+        self.run_loop("normal", env={**env, "MAX_ITERATIONS": "1"})
+        r = self.resume([answers("Done.")], env={**env, "LLM_MODEL": "another", "MAX_ITERATIONS": "9"})
+        self.assertEqual(r.rc, 0, r.err)
+        started, resumed = r.record[0], events_of(r, "run_resumed")[0]
+        # Everything run_started carries but the four that cannot change,
+        # as the values stand now, and three of its own.
+        self.assertEqual(sorted(resumed), sorted((set(started) - {"format", "tenant", "run", "request"})
+                                                 | {"after", "torn_line", "containers_removed"}))
+        self.assertEqual((started["model"], resumed["model"]), ("fake", "another"))
+        self.assertEqual((started["max_iterations"], resumed["max_iterations"]), (1, 9))
+        self.assertEqual((resumed["after"], resumed["torn_line"], resumed["containers_removed"]),
+                         ("iteration limit", None, []))
+
+    def test_each_start_has_its_own_count_of_iterations(self):
+        env = {**self.env(tools=("write_file", "run_command")), "MAX_ITERATIONS": "1"}
+        self.assertEqual(self.run_loop("normal", env=env).rc, 4)
+        self.assertEqual(self.resume(fake_llm.SCENARIOS["normal"][1:], env=env).rc, 4)
+        r = self.resume(fake_llm.SCENARIOS["normal"][2:], env=env)
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual([e["iteration"] for e in events_of(r, "model_request")], [1, 1, 1])
+        self.assertEqual([e["after"] for e in events_of(r, "run_resumed")], ["iteration limit", "iteration limit"])
+
+    def test_every_request_of_a_resumed_run_can_be_rebuilt(self):
+        env = self.env(tools=("write_file", "run_command"))
+        first = self.run_loop("normal", env={**env, "MAX_ITERATIONS": "2"})
+        r = self.resume(fake_llm.SCENARIOS["normal"][2:], env={**env, "LLM_MODEL": "another"})
+        self.assertEqual(r.rc, 0, r.err)
+        sent = [q["body"] for q in first.requests + r.requests]
+        self.assertEqual(rebuild_requests(r.record), sent)
+        self.assertEqual([b["model"] for b in sent], ["fake", "fake", "another"])
+
+    def test_no_request_is_given_with_it(self):
+        self.run_loop("normal", env={**self.env(), "MAX_ITERATIONS": "1"})
+        before = self.record_path().read_text()
+        r = self.resume("answer", args=["Do something else"])
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn("RESUME carries on with a run's own request, so no request is given with it", r.err)
+        self.assertEqual(self.record_path().read_text(), before)
+
+    def test_it_must_have_the_form_of_a_run_id(self):
+        for name in ("../../other/runs/20261120T153045Z-0", "latest", "20261120T153045Z", "/etc", "20261120T153045Z-0/"):
+            r = self.run_loop("answer", env={**self.env(), "RESUME": name})
+            self.assertEqual(r.rc, 2, name)
+            self.assertIn("RESUME must be the id of a run", r.err)
+            self.assertEqual(r.requests, [])
+
+    def test_a_run_that_is_not_there(self):
+        r = self.run_loop("answer", env={**self.env(), "RESUME": "20201120T153045Z-0", "TENANT": "nobody-yet"})
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn('the tenant "nobody-yet" has no run 20201120T153045Z-0', r.err)
+        # A mistyped resume makes no tenant.
+        self.assertFalse((Path(self.state) / "tenants").exists())
+        self.assertFalse((Path(self.top) / "tenants" / "nobody-yet").exists())
+
+    def test_another_tenants_run_is_not_found(self):
+        self.run_loop("normal", env={**self.env(), "MAX_ITERATIONS": "1"})
+        before = self.record_path().read_text()
+        r = self.resume("answer", env={**self.env(), "TENANT": "other"})
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn(f'the tenant "other" has no run {self.run_id()}', r.err)
+        self.assertEqual(self.record_path().read_text(), before)
+
+    def test_a_run_with_its_final_answer_is_not_resumed(self):
+        self.assertEqual(self.run_loop("answer", env=self.env()).rc, 0)
+        before = self.record_path().read_text()
+        r = self.resume("answer")
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn("has its final answer", r.err)
+        self.assertEqual(self.record_path().read_text(), before)
+        self.assertEqual(r.requests, [])
+
+    def test_a_run_another_loop_has_is_refused(self):
+        self.run_loop("normal", env={**self.env(), "MAX_ITERATIONS": "1"})
+        before = self.record_path().read_text()
+        # Hold the lock a running loop would hold.
+        with open(self.record_path(), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            r = self.resume("answer")
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn(f"run {self.run_id()} is in use", r.err)
+        self.assertEqual(self.record_path().read_text(), before)
+        self.assertEqual(r.requests, [])
+
+    def test_a_running_loop_holds_the_lock(self):
+        # Start a run that waits at an approval question, and try to resume
+        # it from a second loop meanwhile.
+        seen = []
+
+        def try_to_resume():
+            seen.append(self.resume("answer"))
+            return "n"
+
+        policy = {**self.env(), "POLICY_FILE": write_policy(self.scratch, [{"tool": "run_command", "action": "ask"}])}
+        self.run_loop([command("echo hi"), answers("Done.")], env=policy, tty=[try_to_resume])
+        self.assertEqual(seen[0].rc, 2, seen[0].err)
+        self.assertIn("is in use", seen[0].err)
+
+    def test_a_record_of_an_earlier_stage_is_not_resumed(self):
+        self.run_loop("normal", env={**self.env(), "MAX_ITERATIONS": "1"})
+        path = self.record_path()
+        path.write_text(path.read_text().replace('"format": 3', '"format": 2', 1))
+        r = self.resume("answer")
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn("was recorded in format 2", r.err)
+
+    def test_a_failed_request_is_sent_again(self):
+        first = self.run_loop(None, env=self.env())  # nothing is listening
+        self.assertEqual(first.rc, 1, first.err)
+        self.assertIn("loop.py: to carry on: RESUME=", first.err)
+        r = self.resume("answer")
+        self.assertEqual((r.rc, r.out), (0, "Hello.\n"), r.err)
+        self.assertEqual(events_of(r, "run_resumed")[0]["after"], "request failed")
+        self.assertEqual(r.requests[0]["body"]["messages"], [{"role": "user", "content": "Do it"}])
+
+    def test_a_pending_approval_is_asked_again(self):
+        procs = []
+
+        def interrupt_and_wait():
+            procs[0].send_signal(signal.SIGINT)
+            time.sleep(0.5)
+            return ""
+
+        env = {**self.env(), "POLICY_FILE": write_policy(self.scratch, [{"tool": "run_command", "action": "ask"}])}
+        script = [command("echo hi"), answers("Done.")]
+        first = self.run_loop(script, env=env, tty=[interrupt_and_wait], started=procs.append)
+        self.assertEqual(first.rc, 130, first.err)
+        r = self.resume(script[1:], env=env, tty=["y"])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertIn("Allow this call? [y/N] ", r.tty)
+        self.assertEqual([e["call_id"] for e in events_of(r, "approval_asked")], ["call_00001", "call_00001"])
+        self.assertEqual([e["answer"] for e in events_of(r, "approval_answered")], ["yes"])
+        self.assertEqual(events_of(r, "tool_result")[0]["message"]["content"], "exit 0\nhi")
+        self.assertEqual(events_of(r, "run_resumed")[0]["after"], "interrupted")
+
+    def test_an_interrupted_call_is_not_run_again(self):
+        script = [command("echo ran >> count.txt; echo printed"), answers("Done.")]
+        self.run_loop(script, env=self.env())
+        self.cut_record_after(lambda e: e["event"] == "tool_started")
+        r = self.resume(script[1:])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual((Path(self.work) / "count.txt").read_text(), "ran\n", "the command ran once")
+        result = events_of(r, "tool_result")[0]
+        out = self.output(r) / "call_00001.out"
+        self.assertEqual((result["stopped"], result["exit_code"], result["file"], result["bytes"]),
+                         ("interrupted", None, "call_00001.out", 8))
+        self.assertEqual(result["message"]["content"],
+                         "error: interrupted: the loop stopped while this call was running, so its outcome is "
+                         f"unknown. It was not run again. What it printed before the stop: {out}")
+        self.assertEqual(out.read_text(), "printed\n", "what it printed before the stop is left as it is")
+        self.assertEqual(kinds(r), ["run_started", "model_request", "model_reply", "tool_started",
+                                    "run_resumed", "tool_result", "model_request", "model_reply", "run_ended"])
+        self.assertEqual(events_of(r, "run_resumed")[0]["after"], "no ending")
+        # The model is told, and what to do next is its choice.
+        self.assertEqual(tool_results(r, 0)[0]["content"], result["message"]["content"])
+        self.assertIn("loop.py: call_00001 was interrupted by the stop. It is not run again\n", r.err)
+
+    def test_an_interrupted_call_with_no_output_file_still_names_one(self):
+        script = [command("echo printed"), answers("Done.")]
+        r = self.run_loop(script, env=self.env())
+        self.cut_record_after(lambda e: e["event"] == "tool_started")
+        (self.output(r) / "call_00001.out").unlink()
+        r = self.resume(script[1:])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(events_of(r, "tool_result")[0]["bytes"], 0)
+        self.assertEqual((self.output(r) / "call_00001.out").read_text(), "")
+
+    def test_a_loop_that_was_killed_in_the_middle_of_a_call(self):
+        def kill_when_started(proc):
+            for _ in range(300):
+                records = find_records(self.state)
+                if records and '"tool_started"' in list(records.values())[0]:
+                    break
+                time.sleep(0.05)
+            proc.send_signal(signal.SIGKILL)
+
+        watchers = []
+
+        def watch(proc):
+            watchers.append(threading.Thread(target=kill_when_started, args=(proc,)))
+            watchers[0].start()
+
+        script = [command("echo once >> count.txt; sleep 3"), answers("Done.")]
+        first = self.run_loop(script, env=self.env(), started=watch)
+        watchers[0].join()
+        self.assertEqual(first.rc, -9)
+        r = self.resume(script[1:])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(events_of(r, "tool_result")[0]["stopped"], "interrupted")
+        self.assertEqual((Path(self.work) / "count.txt").read_text(), "once\n")
+
+    def test_the_calls_that_had_not_started_run_in_order(self):
+        script = [asks_for(call("a", "run_command", {"command": "echo one >> order.txt; echo 1"}),
+                           call("b", "run_command", {"command": "echo two >> order.txt; echo 2"}),
+                           call("c", "run_command", {"command": "echo three >> order.txt; echo 3"})),
+                  answers("Done.")]
+        self.run_loop(script, env=self.env())
+        self.cut_record_after(lambda e: e["event"] == "tool_result")
+        os.unlink(Path(self.work) / "order.txt")
+        r = self.resume(script[1:])
+        self.assertEqual(r.rc, 0, r.err)
+        # The first call had its result and is not run again. The other two
+        # run, in order.
+        self.assertEqual((Path(self.work) / "order.txt").read_text(), "two\nthree\n")
+        self.assertEqual([e["call_id"] for e in events_of(r, "tool_result")], ["call_00001", "call_00002", "call_00003"])
+        self.assertEqual([m["content"] for m in tool_results(r, 0)], ["exit 0\n1", "exit 0\n2", "exit 0\n3"])
+        self.assertEqual(len(events_of(r, "tool_started")), 3)
+
+    def test_what_is_left_of_the_allocation_is_worked_out_from_the_record(self):
+        # Five calls of 612 bytes in one reply, and 2,000 bytes for all of
+        # them. Stopped after the third result, the fourth still gets the
+        # 164 bytes that were left and the fifth gets none, exactly as in a
+        # run that was never stopped.
+        env = self.env(window=8000)
+        whole = self.run_loop("five_in_one_reply", env=env)
+        expected = [e["message"]["content"] for e in events_of(whole, "tool_result")[:5]]
+        self.cut_record_after(lambda e: e["event"] == "tool_result", nth=3)
+        r = self.resume(fake_llm.SCENARIOS["five_in_one_reply"][1:], env=env)
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual([e["message"]["content"] for e in events_of(r, "tool_result")[:5]], expected)
+        self.assertIn("448 of 612 bytes left out", expected[3])
+        self.assertIn("[Not shown: this iteration's results have used their allocation.", expected[4])
+
+    def test_a_refusal_before_the_stop_gives_the_result_and_is_not_checked_again(self):
+        script = [asks_for(call("a", "no_such_tool", {})), answers("Done.")]
+        whole = self.run_loop(script, env=self.env())
+        reason = events_of(whole, "call_refused")[0]["reason"]
+        self.cut_record_after(lambda e: e["event"] == "call_refused")
+        r = self.resume(script[1:])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(len(events_of(r, "call_refused")), 1)
+        self.assertEqual(events_of(r, "tool_result")[0]["message"]["content"], reason)
+        self.assertEqual((self.output(r) / "call_00001.out").read_text(), reason)
+
+    def stopped_after_an_answer(self, answer, again=None):
+        """answer is what is typed at the first start, or None for a start
+        with no terminal. again is what is typed at the resume, likewise."""
+        env = {**self.env(), "POLICY_FILE": write_policy(self.scratch, [{"tool": "run_command", "action": "ask"}])}
+        script = [command("echo ran >> count.txt"), answers("Done.")]
+        self.run_loop(script, env=env, tty=[answer] if answer else None)
+        self.cut_record_after(lambda e: e["event"] == "approval_answered")
+        if os.path.exists(Path(self.work) / "count.txt"):
+            os.unlink(Path(self.work) / "count.txt")
+        # An answer is a decision, so the helper kept the .out file. A loop
+        # stopped right after a yes has not written one.
+        for path in Path(self.state).glob("tenants/*/runs/*/output/call_00001.out"):
+            path.unlink()
+        # With no terminal on the resume, nobody is asked.
+        return self.resume(script[1:], env=env, tty=[again] if again else None)
+
+    def test_a_yes_before_the_stop_stands(self):
+        r = self.stopped_after_an_answer("y")
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(len(events_of(r, "approval_asked")), 1, "the question is not asked again")
+        self.assertEqual((Path(self.work) / "count.txt").read_text(), "ran\n")
+        self.assertIn("loop.py: call_00001: you said yes to this call before the run stopped\n", r.err)
+        self.assertEqual(events_of(r, "tool_result")[0]["exit_code"], 0)
+
+    def test_a_no_before_the_stop_stands(self):
+        r = self.stopped_after_an_answer("n")
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(len(events_of(r, "approval_asked")), 1)
+        self.assertFalse((Path(self.work) / "count.txt").exists())
+        self.assertEqual(events_of(r, "tool_result")[0]["message"]["content"],
+                         "error: refused: the person at the terminal said no. The call did not run.")
+        self.assertEqual(events_of(r, "tool_started"), [])
+
+    def test_no_one_to_ask_before_the_stop_stands(self):
+        # The resume has a terminal and a yes ready. The question is not
+        # put again, so the yes is never read.
+        r = self.stopped_after_an_answer(None, again="y")
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(len(events_of(r, "approval_asked")), 1)
+        self.assertFalse((Path(self.work) / "count.txt").exists())
+        self.assertEqual(events_of(r, "tool_result")[0]["message"]["content"],
+                         "error: refused: this call needs a person's approval, and no person is available to give it. "
+                         "The call did not run.")
+        self.assertEqual(events_of(r, "tool_started"), [])
+
+    def test_a_stop_just_after_the_reply_keeps_the_calls_numbers(self):
+        script = [command("echo one"), command("echo two"), answers("Done.")]
+        self.run_loop(script, env=self.env())
+        # Stop after the second reply, before anything is written about its
+        # call.
+        self.cut_record_after(lambda e: e["event"] == "model_reply", nth=2)
+        for path in Path(self.state).glob("tenants/*/runs/*/output/call_00002.*"):
+            path.unlink()
+        r = self.resume(script[2:])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual([e["call_id"] for e in events_of(r, "tool_result")], ["call_00001", "call_00002"])
+        self.assertEqual((self.output(r) / "call_00002.args").read_text(), '{"command": "echo two"}')
+        self.assertEqual(tool_results(r, 0)[0]["content"], "exit 0\ntwo")
+
+    def test_arguments_a_stopped_start_left_half_saved_are_saved_again(self):
+        script = [command("echo one"), answers("Done.")]
+        r = self.run_loop(script, env=self.env())
+        self.cut_record_after(lambda e: e["event"] == "model_reply")
+        (self.output(r) / "call_00001.args").write_text("")
+        r = self.resume(script[1:])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual((self.output(r) / "call_00001.args").read_text(), '{"command": "echo one"}')
+
+    def test_a_whole_event_whose_line_break_alone_is_missing_is_an_event(self):
+        self.run_loop("normal", env={**self.env(), "MAX_ITERATIONS": "1"})
+        path = self.record_path()
+        path.write_text(path.read_text().rstrip("\n"))
+        r = self.resume([answers("Done.")])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(events_of(r, "run_resumed")[0]["torn_line"], None)
+        self.assertEqual([e["seq"] for e in r.record], list(range(1, len(r.record) + 1)))
+
+    def test_a_cut_short_last_line_is_closed_and_named(self):
+        self.run_loop("normal", env={**self.env(tools=("write_file", "run_command")), "MAX_ITERATIONS": "1"})
+        path = self.record_path()
+        whole = path.read_text()
+        lines = whole.count("\n")
+        with open(path, "a") as f:
+            f.write('{"seq": 7, "time": "2026-12-19T10:00:00.000Z", "event": "model_re')
+        r = self.resume(fake_llm.SCENARIOS["normal"][1:], env=self.env(tools=("write_file", "run_command")))
+        self.assertEqual(r.rc, 0, r.err)
+        text = path.read_text()
+        # The fragment stays where it is, closed by a line break. Nothing
+        # before it changed: the record is only ever added to.
+        self.assertTrue(text.startswith(whole + '{"seq": 7, "time": "2026-12-19T10:00:00.000Z", "event": "model_re\n'))
+        resumed = events_of(r, "run_resumed")[0]
+        self.assertEqual(resumed["torn_line"], lines + 1)
+        # The numbering goes on from the last whole event.
+        self.assertEqual([e["seq"] for e in r.record], list(range(1, len(r.record) + 1)))
+        self.assertEqual(rebuild_requests(r.record)[1:], [q["body"] for q in r.requests])
+
+    def test_a_start_cut_short_while_it_wrote_its_first_line(self):
+        # Two cut-short lines in a row: a write cut short, then a resume cut
+        # short while it wrote run_resumed, as on a disk that stayed full.
+        self.run_loop("normal", env={**self.env(), "MAX_ITERATIONS": "1"})
+        path = self.record_path()
+        lines = path.read_text().count("\n")
+        with open(path, "a") as f:
+            f.write('{"seq": 7, "time": "x", "event": "model_re\n{"seq": 7, "time": "y", "event": "run_res')
+        r = self.resume([answers("Done.")])
+        self.assertEqual(r.rc, 0, r.err)
+        # The first of them is named, and every line from it to the
+        # run_resumed is skipped.
+        self.assertEqual(events_of(r, "run_resumed")[0]["torn_line"], lines + 1)
+        self.assertEqual([e["seq"] for e in r.record], list(range(1, len(r.record) + 1)))
+        # And once more, with those lines now behind a run_resumed.
+        self.cut_record_after(lambda e: e["event"] == "run_resumed")
+        again = self.resume([answers("Done.")])
+        self.assertEqual(again.rc, 0, again.err)
+
+    def test_a_broken_line_in_the_middle_is_an_error(self):
+        self.run_loop("normal", env={**self.env(), "MAX_ITERATIONS": "1"})
+        path = self.record_path()
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text("".join(lines[:2] + ["not json\n"] + lines[2:]))
+        r = self.resume("answer")
+        self.assertEqual(r.rc, 5, r.err)
+        self.assertIn("could not be read", r.err)
+        self.assertEqual(r.requests, [])
+
+    def test_a_final_answer_ends_without_the_line_about_carrying_on(self):
+        r = self.run_loop("answer", env=self.env())
+        self.assertNotIn("to carry on", r.err)
+
+    def test_every_other_ending_says_how_to_carry_on(self):
+        for scenario, env, rc in (("normal", {"MAX_ITERATIONS": "1"}, 4), ("rejected", {}, 1), ("empty_twice", {}, 1)):
+            state = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, state, ignore_errors=True)
+            r = self.run_loop(scenario, env={**self.env(), "STATE_DIR": state, **env})
+            self.assertEqual(r.rc, rc, r.err)
+            (run_id,) = os.listdir(Path(state) / "tenants" / "test" / "runs")
+            self.assertTrue(r.err.endswith(f"loop.py: to carry on: RESUME={run_id}\n"), r.err)
+
+    def test_a_run_that_never_started_says_nothing_about_carrying_on(self):
+        r = self.run_loop("answer", env={**self.env(), "TOOLS_DIR": "/no/such/tools"})
+        self.assertNotIn("to carry on", r.err)
+
+    def test_with_the_same_model_the_sizes_go_on_from_the_services_counts(self):
+        script = [fake_llm.counted(command("echo one"), 300, 20), fake_llm.counted(command("echo two"), 350, 20),
+                  fake_llm.counted(answers("Done."), 400, 5)]
+        env = self.env(window=8000)
+        self.run_loop(script, env={**env, "MAX_ITERATIONS": "1"})
+        r = self.resume(script[1:], env=env)
+        self.assertEqual(r.rc, 0, r.err)
+        asked = events_of(r, "model_request")
+        # The static part is the service's count of the run's first request,
+        # across the stop.
+        self.assertEqual([e["static"] for e in asked[1:]], [300, 300])
+        self.assertEqual(asked[1]["history"], 20)
+
+    def test_with_another_model_the_sizes_start_again_from_bytes(self):
+        script = [fake_llm.counted(command("echo one"), 300, 20), fake_llm.counted(command("echo two"), 350, 20),
+                  fake_llm.counted(answers("Done."), 400, 5)]
+        env = self.env(window=8000)
+        first = self.run_loop(script, env={**env, "MAX_ITERATIONS": "1"})
+        # The static part in bytes, with the new model's name in it: three
+        # letters more than "fake".
+        static_bytes = events_of(first, "model_request")[0]["static"] + len("another") - len("fake")
+        r = self.resume(script[1:], env={**env, "LLM_MODEL": "another"})
+        self.assertEqual(r.rc, 0, r.err)
+        asked = events_of(r, "model_request")
+        # The first request after the resume goes by bytes, as a run's first
+        # request does: the old counts were another model's.
+        self.assertEqual(asked[1]["static"], static_bytes)
+        self.assertGreater(asked[1]["history"], 20)
+        # The next one has the new model's count of a request, 350. The
+        # static part is taken at its bytes, and never as more than that.
+        self.assertEqual(asked[2]["static"], min(350, static_bytes))
+        self.assertEqual(asked[2]["history"], 350 + 20 - min(350, static_bytes))
+
+    def test_a_reply_the_first_model_did_not_count_does_not_hold_the_next_model_to_bytes(self):
+        counted = [fake_llm.counted(command("echo two"), 350, 20), fake_llm.counted(answers("Done."), 400, 5)]
+        env = self.env(window=8000)
+        first = self.run_loop([fake_llm.no_count(command("echo one"))], env={**env, "MAX_ITERATIONS": "1"})
+        static_bytes = events_of(first, "model_request")[0]["static"] + len("another") - len("fake")
+        r = self.resume(counted, env={**env, "LLM_MODEL": "another"})
+        self.assertEqual(r.rc, 0, r.err)
+        asked = events_of(r, "model_request")
+        # Once the new model has counted a request, the sizes go by its
+        # counts, though the first start's reply had none.
+        self.assertEqual(asked[2]["static"], min(350, static_bytes))
+        self.assertEqual(asked[2]["history"], 350 + 20 - min(350, static_bytes))
+
+    def test_with_a_window_too_small_for_the_older_steps_no_summary_is_asked_for(self):
+        # Two steps that each print about 7,000 bytes, shown whole in a
+        # window of 32,000.
+        script = [fake_llm.counted(command("seq 1 1500"), 300, 20),
+                  fake_llm.counted(command("seq 1 1500"), 2500, 20)]
+        first = self.run_loop(script, env={**self.env(window=32000), "MAX_ITERATIONS": "2"})
+        self.assertEqual(first.rc, 4, first.err)
+        # A window that holds the request and the tools' descriptions, and
+        # not the first of those steps as well.
+        r = self.resume([answers("never asked")], env=self.env(window=4000))
+        self.assertEqual(r.rc, 6, r.err)
+        self.assertEqual(r.requests, [])
+        self.assertEqual(events_of(r, "model_request"), events_of(first, "model_request"))
+        ended = events_of(r, "run_ended")[-1]
+        self.assertEqual(ended["reason"], "view too large")
+        self.assertIn("The older steps do not fit this window", ended["detail"])
+
+
+def docker_stand_in():
+    """The stand-in for the docker command, beside this file."""
+    return HERE / "fake_docker.py"
+
+
+@unittest.skipUnless(a_tool_user(), "needs root and a user named tool or nobody")
+class DockerTest(PolicyTest):
+    """A PolicyTest that starts the loop with TOOL_RUNNER=docker against the
+    stand-in for the docker command, tests/fake_docker.py.
+
+    The stand-in runs a container's program as an ordinary process, so
+    these tests check the loop's side of the sandbox: what it asks Docker
+    for, in what order, and what it does with the answers. The loop must be
+    root with a tool user, as in the image."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = a_tool_user()
+        os.chmod(self.top, 0o755)
+        os.rmdir(self.work)  # the loop makes the tenant's directory itself
+        os.rmdir(Path(self.top) / "tenants")
+        self.open = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.open, ignore_errors=True)
+        os.chmod(self.open, 0o755)
+        self.state = str(Path(self.open) / "state")
+        os.mkdir(self.state, 0o755)
+        # A directory with the stand-in in it, under the name docker.
+        self.bin = Path(self.open) / "bin"
+        self.bin.mkdir()
+        os.symlink(docker_stand_in(), self.bin / "docker")
+        self.fake = Path(self.open) / "docker"
+        self.fake.mkdir()
+        self.configure()
+        self.env = {"TOOL_RUNNER": "docker", "TOOL_USER": self.user.pw_name, "STATE_DIR": self.state,
+                    "FAKE_DOCKER": str(self.fake)}
+
+    def configure(self, **changes):
+        """Write the stand-in's config.json: the two volumes the loop's
+        defaults name, leading to this test's directories, and any changes."""
+        config = {"volumes": {"stage5": self.top, "loop-up-state": self.state}, **changes}
+        (self.fake / "config.json").write_text(json.dumps(config))
+
+    def run_docker(self, scenario=None, env=None, **kw):
+        return self.run_loop(scenario, env={**self.env, **(env or {})}, path=str(self.bin), **kw)
+
+    def asked(self, command=None):
+        """Every command line the loop gave docker, in order, as lists.
+        With command, only those that start with it."""
+        try:
+            lines = [json.loads(line) for line in (self.fake / "log.jsonl").read_text().splitlines()]
+        except FileNotFoundError:
+            return []
+        return [line for line in lines if command is None or line[0] == command]
+
+    def creates(self):
+        """The "docker create" command lines for tools' calls, without the
+        one for the check at startup."""
+        return [line for line in self.asked("create") if not line[line.index("--name") + 1].endswith("-check")]
+
+    def output(self, r):
+        return Path(r.record[0]["output_dir"])
+
+
+def option(line, name):
+    """Every value given for one option on a docker command line."""
+    return [line[n + 1] for n, word in enumerate(line) if word == name]
+
+
+class TestSandboxAtStartup(DockerTest):
+    """47. With TOOL_RUNNER=docker the loop tries the sandbox once before
+    anything depends on it, and stops with exit code 7 if it cannot be
+    provided. It never falls back to running tools beside itself."""
+
+    def refused(self, said, **changes):
+        self.configure(**changes)
+        r = self.run_docker("normal")
+        self.assertEqual(r.rc, 7, r.err)
+        self.assertIn("loop.py: the sandbox could not be provided: ", r.err)
+        self.assertIn(said, r.err)
+        self.assertEqual(r.requests, [], "the loop must not reach the model")
+        self.assertEqual(r.records, {})
+        # The run's directory, made before the check, is gone again.
+        self.assertEqual(os.listdir(Path(self.state) / "tenants" / "test" / "runs"), [])
+        return r
+
+    def test_it_is_tried_and_the_run_goes_ahead(self):
+        r = self.run_docker("normal")
+        self.assertEqual((r.rc, r.out), (0, "fib.py prints: 0 1 1 2 3 5 8 13 21 34\n"), r.err)
+        self.assertEqual([line[0] for line in self.asked()][:9],
+                         ["version", "image", "volume", "volume", "info", "rm", "create", "start", "container"])
+        sandbox = r.record[0]["sandbox"]
+        self.assertEqual((sandbox["runner"], sandbox["image"], sandbox["work_volume"], sandbox["state_volume"],
+                          sandbox["docker_version"]), ("docker", "loop-up", "stage5", "loop-up-state", "28.1.1"))
+        self.assertEqual(sandbox["applied"], {"tool_memory_mb": True, "tool_cpus": True, "tool_processes": True})
+        self.assertEqual(sandbox["work_dir"], os.path.realpath(self.work))
+
+    def test_the_check_leaves_nothing_behind(self):
+        r = self.run_docker("answer")
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(os.listdir(self.work), [])
+        self.assertEqual(os.listdir(self.output(r)), [])
+        self.assertEqual(os.listdir(self.fake / "containers"), [])
+
+    def test_the_check_is_given_what_a_tool_is_given(self):
+        r = self.run_docker("answer")
+        check = self.asked("create")[0]
+        run = r.record[0]["run"]
+        self.assertEqual(option(check, "--name"), [f"loop-up-test-{run}-check"])
+        self.assertEqual(option(check, "--mount"),
+                         ["type=volume,src=stage5,dst=/work,volume-subpath=tenants/test,volume-nocopy,readonly",
+                          f"type=volume,src=loop-up-state,dst={self.output(r)},"
+                          f"volume-subpath=tenants/test/runs/{run}/output,volume-nocopy,readonly"])
+
+    def test_docker_does_not_answer(self):
+        r = self.refused("Docker did not answer", version=None)
+        self.assertIn("-v /var/run/docker.sock:/var/run/docker.sock", r.err)
+
+    def test_no_docker_client(self):
+        os.unlink(self.bin / "docker")
+        r = self.run_loop("normal", env={**self.env, "PATH": str(self.bin)})
+        self.assertEqual(r.rc, 7, r.err)
+        self.assertIn("the docker client could not be run", r.err)
+        self.assertEqual(r.records, {})
+
+    def test_docker_older_than_26(self):
+        self.refused("Docker Engine 25.0.5 is too old", version="25.0.5")
+
+    def test_docker_26_is_new_enough(self):
+        self.configure(version="26.0.0")
+        self.assertEqual(self.run_docker("answer").rc, 0)
+
+    def test_no_image(self):
+        self.refused("Docker has no image named 'loop-up' (TOOL_IMAGE)", images=[])
+
+    def test_another_image_can_be_named(self):
+        self.configure(images=["mine"])
+        r = self.run_docker("answer", env={"TOOL_IMAGE": "mine"})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(r.record[0]["sandbox"]["image"], "mine")
+
+    def test_a_volume_docker_does_not_have(self):
+        self.refused("Docker has no volume named 'stage5' (WORK_VOLUME)", volumes={"loop-up-state": self.state})
+        self.refused("Docker has no volume named 'loop-up-state' (STATE_VOLUME)", volumes={"stage5": self.top})
+
+    def test_a_working_volume_that_is_not_the_loops_own(self):
+        # Docker has a volume of that name, and it is some other volume: it
+        # even has the tenant's directory. The marker gives it away.
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        os.makedirs(Path(other) / "tenants" / "test")
+        r = self.refused("WORK_VOLUME is 'stage5', and that is not the volume the loop has as its working directory",
+                         volumes={"stage5": other, "loop-up-state": self.state})
+        self.assertIn("Set WORK_VOLUME to the name of the volume on the loop's own docker run command", r.err)
+        self.assertEqual(os.listdir(self.work), [], "the marker is removed")
+
+    def test_a_state_volume_that_is_not_the_loops_own(self):
+        # A volume with every directory the loop's has, which is still
+        # another volume.
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        procs = []
+
+        # The run's directory is not known ahead, so mirror the state
+        # directory into the other volume the moment the check starts.
+        def mirror(proc):
+            def copy():
+                for _ in range(400):
+                    found = list(Path(self.state).glob("tenants/test/runs/*/output"))
+                    if found:
+                        os.makedirs(Path(other) / found[0].relative_to(self.state), exist_ok=True)
+                        return
+                    time.sleep(0.005)
+            procs.append(threading.Thread(target=copy))
+            procs[0].start()
+
+        self.configure(volumes={"stage5": self.top, "loop-up-state": other})
+        r = self.run_docker("normal", started=mirror)
+        procs[0].join()
+        self.assertEqual(r.rc, 7, r.err)
+        self.assertRegex(r.err, "STATE_VOLUME is 'loop-up-state', and that is not the volume the loop has as its "
+                                "state directory|Docker could not start a tool's container")
+        self.assertEqual(r.requests, [])
+
+    def test_a_volume_without_the_tenants_directory(self):
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        r = self.refused("Docker could not start a tool's container", volumes={"stage5": other, "loop-up-state": self.state})
+        self.assertIn("WORK_VOLUME is 'stage5' and STATE_VOLUME is 'loop-up-state'", r.err)
+
+    def test_volumes_under_other_names(self):
+        self.configure(volumes={"my-work": self.top, "my-state": self.state})
+        r = self.run_docker("normal", env={"WORK_VOLUME": "my-work", "STATE_VOLUME": "my-state"})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual((r.record[0]["sandbox"]["work_volume"], r.record[0]["sandbox"]["state_volume"]),
+                         ("my-work", "my-state"))
+        self.assertTrue(all(m.startswith(("type=volume,src=my-work,", "type=volume,src=my-state,"))
+                            for line in self.asked("create") for m in option(line, "--mount")))
+
+    def test_a_volume_name_that_could_not_be_one(self):
+        for name in ("a,readonly", "../x", "a b", ""):
+            r = self.run_docker("answer", env={"WORK_VOLUME": name})
+            if name == "":
+                self.assertEqual(r.rc, 0, "an empty value counts as not set")
+                continue
+            self.assertEqual(r.rc, 2, name)
+            self.assertIn("WORK_VOLUME must be the name of a Docker volume", r.err)
+
+    def test_docker_cannot_start_a_container(self):
+        self.refused("Docker could not create a tool's container", creates_allowed=0)
+        self.refused("Docker could not start a tool's container: no runtime", start_fails="no runtime")
+
+    def test_tool_user_must_be_set(self):
+        r = self.run_docker("answer", env={"TOOL_USER": ""})
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn("TOOL_RUNNER is docker, and TOOL_USER is not set", r.err)
+        self.assertEqual(self.asked(), [])
+
+    def test_the_tools_must_be_the_images_own(self):
+        tools = Path(self.open) / "tools"
+        shutil.copytree(TOOLS, tools)
+        r = self.run_docker("answer", env={"TOOLS_DIR": str(tools)})
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn("TOOLS_DIR names another directory", r.err)
+        self.assertEqual(self.asked(), [])
+
+    def test_a_runner_the_loop_does_not_know(self):
+        r = self.run_docker("answer", env={"TOOL_RUNNER": "podman"})
+        self.assertEqual(r.rc, 2, r.err)
+        self.assertIn('TOOL_RUNNER must be "docker", or not set', r.err)
+
+    def test_a_limit_docker_cannot_apply_is_reported_and_recorded_and_the_run_goes_on(self):
+        self.configure(info={"MemoryLimit": False, "SwapLimit": False, "CpuCfsQuota": False, "PidsLimit": False})
+        r = self.run_docker("normal")
+        self.assertEqual(r.rc, 0, r.err)
+        for line in ("loop.py: limit not in force: this Docker cannot limit memory. tool_memory_mb (512) is not applied.\n",
+                     "loop.py: limit not in force: this Docker cannot limit CPU. tool_cpus (1) is not applied.\n",
+                     "loop.py: limit not in force: this Docker cannot limit the number of processes. "
+                     "tool_processes (256) is not applied.\n"):
+            self.assertIn(line, r.err)
+        sandbox = r.record[0]["sandbox"]
+        self.assertEqual(sandbox["applied"], {"tool_memory_mb": False, "tool_cpus": False, "tool_processes": False})
+        self.assertEqual((sandbox["tool_memory_mb"], sandbox["tool_cpus"], sandbox["tool_processes"]), (512, 1, 256))
+        # The flags are left off: a limit that is not there is not asked for.
+        for line in self.asked("create"):
+            for flag in ("--memory", "--memory-swap", "--cpus", "--pids-limit"):
+                self.assertNotIn(flag, line)
+
+    def test_one_limit_docker_cannot_apply(self):
+        self.configure(info={"MemoryLimit": True, "SwapLimit": False, "CpuCfsQuota": False, "PidsLimit": True})
+        r = self.run_docker("normal")
+        self.assertEqual(r.rc, 0, r.err)
+        # Two lines: one for the CPU limit, one for swap.
+        self.assertEqual(r.err.count("limit not in force"), 2)
+        self.assertIn("loop.py: limit not in force: this Docker cannot limit swap. A tool may use swap beyond "
+                      "tool_memory_mb (512).\n", r.err)
+        self.assertEqual(r.record[0]["sandbox"]["applied"],
+                         {"tool_memory_mb": True, "tool_cpus": False, "tool_processes": True})
+        line = self.creates()[0]
+        self.assertEqual((option(line, "--memory"), option(line, "--memory-swap"), option(line, "--cpus"),
+                          option(line, "--pids-limit")), (["512m"], [], [], ["256"]))
+
+    def test_a_limit_the_policy_turned_off_is_not_reported(self):
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(json.dumps({"rules": [{"tool": n, "action": "run"} for n in ("write_file", "run_command")],
+                                    "tool_memory_mb": None, "tool_processes": None}))
+        r = self.run_docker("normal", env={"POLICY_FILE": str(path)})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertNotIn("limit not in force", r.err)
+        self.assertEqual(r.record[0]["sandbox"]["applied"],
+                         {"tool_memory_mb": False, "tool_cpus": True, "tool_processes": False})
+        line = self.creates()[0]
+        self.assertEqual((option(line, "--memory"), option(line, "--cpus"), option(line, "--pids-limit")),
+                         ([], ["1"], []))
+
+
+class TestSandboxCalls(DockerTest):
+    """48. Each call of a tool gets a container of its own: created, started,
+    asked about and removed. What the container is given is on the create
+    command line."""
+
+    def test_create_start_ask_remove_for_every_call(self):
+        r = self.run_docker("normal")
+        self.assertEqual(r.rc, 0, r.err)
+        run = r.record[0]["run"]
+        after_check = self.asked()[self.asked().index(["rm", "-f", f"loop-up-test-{run}-check"], 6) + 1:]
+        names = [f"loop-up-test-{run}-call_0000{n}" for n in (1, 2)]
+        self.assertEqual([(line[0], line[-1] if line[0] != "create" else option(line, "--name")[0])
+                          for line in after_check],
+                         [("create", names[0]), ("start", names[0]), ("container", names[0]), ("rm", names[0]),
+                          ("create", names[1]), ("start", names[1]), ("container", names[1]), ("rm", names[1])])
+        self.assertEqual(os.listdir(self.fake / "containers"), [], "no container is left")
+        # The record names each call's container before it starts.
+        self.assertEqual([e["container"] for e in events_of(r, "tool_started")], names)
+        # Files in the working directory carry from one call to the next.
+        self.assertEqual(tool_results(r, 2)[0]["content"], "exit 0\n0 1 1 2 3 5 8 13 21 34")
+
+    def test_what_a_container_is_given(self):
+        r = self.run_docker([command("true"), answers("Done.")])
+        self.assertEqual(r.rc, 0, r.err)
+        line = self.creates()[0]
+        run = r.record[0]["run"]
+        self.assertEqual(option(line, "--name"), [f"loop-up-test-{run}-call_00001"])
+        self.assertEqual(option(line, "--label"), [f"loop-up.run=test/{run}"])
+        self.assertEqual(option(line, "--network"), ["none"])
+        self.assertIn("--read-only", line)
+        self.assertEqual(option(line, "--tmpfs"), ["/tmp:size=64m"])
+        self.assertEqual(option(line, "--user"), [f"{self.user.pw_uid}:{self.user.pw_gid}"])
+        self.assertEqual(option(line, "--cap-drop"), ["ALL"])
+        self.assertEqual(option(line, "--security-opt"), ["no-new-privileges"])
+        self.assertEqual(option(line, "--workdir"), ["/work"])
+        self.assertEqual(option(line, "--entrypoint"), ["/usr/bin/env"])
+        self.assertEqual((option(line, "--memory"), option(line, "--memory-swap"), option(line, "--cpus"),
+                          option(line, "--pids-limit")), (["512m"], ["512m"], ["1"], ["256"]))
+        # No terminal: -i for its input, and no -t.
+        self.assertIn("-i", line[:line.index("loop-up")])
+        self.assertNotIn("-t", line)
+        self.assertNotIn("-it", line)
+        # The Docker socket is given to no container.
+        self.assertNotIn("docker.sock", json.dumps(line))
+        # After the image: env -i, the fixed list, timeout, and the tool.
+        program = line[line.index("loop-up") + 1:]
+        self.assertEqual(program, ["-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                                   "HOME=/work", f"USER={self.user.pw_name}", f"LOGNAME={self.user.pw_name}",
+                                   "LOOP_RESULT_BYTES=25000", f"LOOP_OUTPUT_DIR={self.output(r)}",
+                                   "timeout", "-k", "5", "125", str(TOOLS / "run_command")])
+
+    def test_each_tool_gets_the_mounts_it_asked_for(self):
+        script = [asks_for(call("a", "write_file", {"path": "a.txt", "content": "one\n"}),
+                           call("b", "read_file", {"path": "a.txt"}),
+                           call("c", "search", {"pattern": "one"}),
+                           call("d", "edit_file", {"path": "a.txt", "old_text": "one", "new_text": "two"}),
+                           call("e", "run_command", {"command": "cat a.txt"})),
+                  answers("Done.")]
+        r = self.run_docker(script)
+        self.assertEqual(r.rc, 0, r.err)
+        run = r.record[0]["run"]
+        work = "type=volume,src=stage5,dst=/work,volume-subpath=tenants/test,volume-nocopy"
+        output = (f"type=volume,src=loop-up-state,dst={self.output(r)},"
+                  f"volume-subpath=tenants/test/runs/{run}/output,volume-nocopy,readonly")
+        self.assertEqual([option(line, "--mount") for line in self.creates()],
+                         [[work],                          # write_file: read and write, no saved output
+                          [work + ",readonly", output],    # read_file: both to read
+                          [work + ",readonly", output],    # search
+                          [work],                          # edit_file
+                          [work, output]])                 # run_command
+        self.assertEqual(tool_results(r, 1)[4]["content"], "exit 0\ntwo")
+
+    def test_none_of_the_loops_settings_reaches_a_tool(self):
+        r = self.run_docker([command("env | sort"), answers("Done.")],
+                            env={"LLM_API_KEY": "sk-secret", "SOMETHING_OF_MINE": "1"})
+        self.assertEqual(r.rc, 0, r.err)
+        printed = tool_results(r, 1)[0]["content"].split("\n")[1:]
+        names = sorted(line.split("=")[0] for line in printed)
+        # bash adds a few of its own (PWD, SHLVL, _, OLDPWD). Everything else
+        # is the fixed list.
+        self.assertEqual([n for n in names if n not in ("PWD", "SHLVL", "_", "OLDPWD")],
+                         ["HOME", "LOGNAME", "LOOP_OUTPUT_DIR", "LOOP_RESULT_BYTES", "PATH", "USER"])
+        self.assertNotIn("sk-secret", json.dumps(self.asked()))
+        self.assertNotIn("sk-secret", "\n".join(printed))
+
+    def test_a_tools_own_exit_code_is_never_taken_for_dockers(self):
+        # 125, 126 and 127 are the codes "docker run" itself uses for its own
+        # failures. From a tool they are the tool's.
+        for code in (125, 126, 127, 1):
+            r = self.run_docker([command(f"echo out; exit {code}"), answers("Done.")])
+            self.assertEqual(r.rc, 0, (code, r.err))
+            self.assertEqual(tool_results(r, 1)[0]["content"], f"exit {code}\nout")
+            self.assertEqual(events_of(r, "tool_result")[0]["exit_code"], code)
+
+    def test_a_tool_killed_inside_its_container_shows_128_plus_the_signal(self):
+        r = self.run_docker([command("kill -9 $$"), answers("Done.")])
+        self.assertEqual(events_of(r, "tool_result")[0]["exit_code"], 137)
+
+    def test_ask_human_runs_beside_the_loop(self):
+        r = self.run_docker("ask_human", tty=["blue"])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual(tool_results(r, 1)[0]["content"], "exit 0\nblue")
+        self.assertEqual(self.creates(), [], "no container is made for it")
+        self.assertEqual(events_of(r, "tool_started")[0]["container"], None)
+
+    def test_the_tool_beside_the_loop_gets_the_same_short_environment(self):
+        # A stand-in for ask_human could not be used: the tools must be the
+        # image's own. So look at what the loop gave the real one, through
+        # /proc, while it waits for its answer.
+        seen = []
+
+        def look():
+            for pid in os.listdir("/proc"):
+                try:
+                    command_line = Path("/proc", pid, "cmdline").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                if any(word.endswith(b"/tools/ask_human") for word in command_line):
+                    # Read as the tool user. In a container root may not
+                    # read another user's environment, and a user may always
+                    # read its own.
+                    shown = subprocess.run(["cat", f"/proc/{pid}/environ"], capture_output=True, timeout=10,
+                                           user=self.user.pw_uid, group=self.user.pw_gid, extra_groups=[])
+                    if shown.returncode == 0:
+                        seen.append(shown.stdout.split(b"\0"))
+            return "blue"
+
+        r = self.run_docker("ask_human", tty=[look], env={"LLM_API_KEY": "sk-secret"})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertTrue(seen, "ask_human was not found while it waited")
+        names = sorted(item.split(b"=")[0].decode() for item in seen[0] if item)
+        self.assertEqual(names, ["HOME", "LOGNAME", "LOOP_OUTPUT_DIR", "LOOP_RESULT_BYTES", "PATH", "USER"])
+
+    def test_docker_failing_in_the_middle_of_a_run_ends_it(self):
+        # The check at startup and the first call get their containers. The
+        # second call's cannot be created.
+        self.configure(creates_allowed=2)
+        r = self.run_docker([command("echo one"), command("echo two >> ran.txt"), answers("Done.")])
+        self.assertEqual(r.rc, 7, r.err)
+        self.assertEqual((r.record[-1]["reason"], r.record[-1]["exit_code"]), ("sandbox failed", 7))
+        self.assertIn("loop.py: the sandbox failed: the container for call_00002 could not be created", r.err)
+        self.assertIn("loop.py: to carry on: RESUME=", r.err)
+        # The tool did not run beside the loop in the container's place.
+        self.assertFalse((Path(self.work) / "ran.txt").exists())
+        self.assertEqual(kinds(r)[-2:], ["tool_started", "run_ended"])
+
+    def test_a_container_that_could_not_be_started_ends_the_run(self):
+        # The check at startup gets its container started. The first call's
+        # is created, and Docker then fails to start it.
+        self.configure(start_fails="OCI runtime create failed", starts_allowed=1)
+        r = self.run_docker([command("echo two >> ran.txt"), answers("Done.")])
+        self.assertEqual(r.rc, 7, r.err)
+        self.assertEqual(r.record[-1]["reason"], "sandbox failed")
+        self.assertIn("loop.py: the sandbox failed: the container for call_00001 did not run: "
+                      "OCI runtime create failed", r.err)
+        self.assertFalse((Path(self.work) / "ran.txt").exists())
+        self.assertEqual(os.listdir(self.fake / "containers"), [], "the container is removed")
+
+    def test_a_stop_during_the_check_at_startup_leaves_nothing(self):
+        # Slow the check's container down, and stop the loop while it runs.
+        slow = self.bin / "slow"
+        slow.mkdir()
+        (slow / "docker").write_text(f"#!/bin/bash\nif [[ $1 == start ]]; then sleep 3; fi\n"
+                                     f"exec {self.bin}/docker \"$@\"\n")
+        (slow / "docker").chmod(0o755)
+
+        def stop_soon(proc):
+            threading.Timer(1.5, proc.send_signal, [signal.SIGTERM]).start()
+
+        r = self.run_loop("normal", env=self.env, path=str(slow), started=stop_soon)
+        self.assertEqual(r.rc, 143, r.err)
+        self.assertEqual(os.listdir(self.work), [], "the marker in the working directory is removed")
+        self.assertEqual(os.listdir(Path(self.state) / "tenants" / "test" / "runs"), [])
+        self.assertEqual(r.records, {})
+
+    def test_the_time_limit_removes_the_container(self):
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(json.dumps({"rules": [{"tool": "run_command", "action": "run"}], "tool_seconds": 1}))
+        started = time.monotonic()
+        r = self.run_docker([command("echo $$ > pid.txt; echo before; sleep 60"), answers("Done.")],
+                            env={"POLICY_FILE": str(path)})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertLess(time.monotonic() - started, 20)
+        result = events_of(r, "tool_result")[0]
+        self.assertEqual((result["stopped"], result["exit_code"]), ("time limit", None))
+        self.assertTrue(result["message"]["content"].startswith("stopped: the call ran longer than the time limit "
+                                                                "of 1 second."))
+        run = r.record[0]["run"]
+        self.assertIn(["rm", "-f", f"loop-up-test-{run}-call_00001"], self.asked())
+        # The container ends itself a little later, should the loop be gone.
+        self.assertIn(["timeout", "-k", "5", "6"], [line[-5:-1] for line in self.creates()])
+        # Removing the container ended the command.
+        pid = int((Path(self.work) / "pid.txt").read_text())
+        time.sleep(0.2)
+        self.assertFalse(running(pid), "the command is still running")
+
+    def test_the_ceiling_on_output_removes_the_container(self):
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(json.dumps({"rules": [{"tool": "run_command", "action": "run"}], "output_bytes": 4000}))
+        r = self.run_docker([command("yes 0123456789"), answers("Done.")], env={"POLICY_FILE": str(path)})
+        self.assertEqual(r.rc, 0, r.err)
+        result = events_of(r, "tool_result")[0]
+        self.assertEqual(result["stopped"], "output limit")
+        self.assertEqual(os.path.getsize(self.output(r) / "call_00001.out"), result["bytes"])
+        self.assertIn(["rm", "-f", f"loop-up-test-{r.record[0]['run']}-call_00001"], self.asked())
+
+    def test_a_process_left_in_the_background_ends_with_the_call(self):
+        started = time.monotonic()
+        r = self.run_docker([command("sleep 60 & echo $! > pid.txt; echo started"), answers("Done.")])
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertLess(time.monotonic() - started, 20, "the background process held the loop")
+        self.assertEqual(events_of(r, "tool_result")[0]["message"]["content"], "exit 0\nstarted")
+
+    def test_ctrl_c_removes_the_container_before_the_ending_is_recorded(self):
+        def stop_when_started(proc):
+            for _ in range(400):
+                if (Path(self.work) / "pid.txt").exists():
+                    break
+                time.sleep(0.05)
+            proc.send_signal(signal.SIGINT)
+
+        watchers = []
+
+        def watch(proc):
+            watchers.append(threading.Thread(target=stop_when_started, args=(proc,)))
+            watchers[0].start()
+
+        r = self.run_docker([command("echo $$ > pid.txt; sleep 60"), answers("Done.")], started=watch)
+        watchers[0].join()
+        self.assertEqual(r.rc, 130, r.err)
+        self.assertEqual(kinds(r)[-2:], ["tool_started", "run_ended"])
+        self.assertEqual(self.asked()[-1], ["rm", "-f", f"loop-up-test-{r.record[0]['run']}-call_00001"])
+        pid = int((Path(self.work) / "pid.txt").read_text())
+        time.sleep(0.2)
+        self.assertFalse(running(pid), "the command is still running")
+        self.assertEqual(os.listdir(self.fake / "containers"), [])
+        self.assertIn("loop.py: to carry on: RESUME=", r.err)
+
+    def test_a_request_to_end_removes_the_container_too(self):
+        def stop_when_started(proc):
+            for _ in range(400):
+                if (Path(self.work) / "pid.txt").exists():
+                    break
+                time.sleep(0.05)
+            proc.send_signal(signal.SIGTERM)
+
+        watchers = []
+
+        def watch(proc):
+            watchers.append(threading.Thread(target=stop_when_started, args=(proc,)))
+            watchers[0].start()
+
+        r = self.run_docker([command("echo $$ > pid.txt; sleep 60"), answers("Done.")], started=watch)
+        watchers[0].join()
+        self.assertEqual(r.rc, 143, r.err)
+        self.assertEqual(os.listdir(self.fake / "containers"), [])
+        self.assertEqual(r.record[-1]["reason"], "terminated")
+
+
+class TestSandboxResume(DockerTest):
+    """49. A resume removes any container the stopped run left behind, so an
+    interrupted call is certain to be over."""
+
+    def test_a_killed_loop_leaves_a_container_and_the_resume_removes_it(self):
+        def kill_when_started(proc):
+            for _ in range(400):
+                if (Path(self.work) / "pid.txt").exists():
+                    break
+                time.sleep(0.05)
+            proc.send_signal(signal.SIGKILL)
+
+        watchers = []
+
+        def watch(proc):
+            watchers.append(threading.Thread(target=kill_when_started, args=(proc,)))
+            watchers[0].start()
+
+        script = [command("echo $$ > pid.txt; echo once >> count.txt; sleep 60"), answers("Done.")]
+        first = self.run_docker(script, started=watch, err_to_file=True)
+        watchers[0].join()
+        self.assertEqual(first.rc, -9)
+        run = first.record[0]["run"]
+        name = f"loop-up-test-{run}-call_00001"
+        pid = int((Path(self.work) / "pid.txt").read_text())
+        self.assertTrue(running(pid), "the command outlives a loop that was killed outright")
+        self.assertEqual(os.listdir(self.fake / "containers"), [f"{name}.json"])
+
+        r = self.run_docker(script[1:], env={"RESUME": run})
+        self.assertEqual(r.rc, 0, r.err)
+        resumed = events_of(r, "run_resumed")[0]
+        self.assertEqual(resumed["containers_removed"], [name])
+        self.assertIn(["ps", "-a", "--filter", f"label=loop-up.run=test/{run}", "--format", "{{.Names}}"], self.asked())
+        time.sleep(0.2)
+        self.assertFalse(running(pid), "the command is still running after the resume")
+        self.assertEqual(os.listdir(self.fake / "containers"), [])
+        # The call is not run again, and the model is told.
+        self.assertEqual((Path(self.work) / "count.txt").read_text(), "once\n")
+        self.assertEqual(events_of(r, "tool_result")[0]["stopped"], "interrupted")
+        # The container is removed before anything is written.
+        self.assertEqual(kinds(r)[kinds(r).index("run_resumed") + 1], "tool_result")
+
+    def test_a_resume_tries_the_sandbox_again(self):
+        first = self.run_docker("normal", env={"MAX_ITERATIONS": "1"})
+        self.assertEqual(first.rc, 4, first.err)
+        run = first.record[0]["run"]
+        before = list(first.records.values())[0]
+        self.configure(version=None)
+        r = self.run_docker(fake_llm.SCENARIOS["normal"][1:], env={"RESUME": run})
+        self.assertEqual(r.rc, 7, r.err)
+        self.assertEqual(list(r.records.values())[0], before, "nothing is written to the record")
+        self.assertTrue((Path(self.state) / "tenants" / "test" / "runs" / run / "output").is_dir())
+        self.configure()
+        r = self.run_docker(fake_llm.SCENARIOS["normal"][1:], env={"RESUME": run})
+        self.assertEqual(r.rc, 0, r.err)
+
+    def test_a_run_made_without_the_sandbox_can_be_carried_on_with_it(self):
+        first = self.run_docker("normal", env={"MAX_ITERATIONS": "1", "TOOL_RUNNER": ""})
+        self.assertEqual(first.rc, 4, first.err)
+        r = self.run_docker(fake_llm.SCENARIOS["normal"][1:], env={"RESUME": first.record[0]["run"]})
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual((r.record[0]["sandbox"]["runner"], events_of(r, "run_resumed")[0]["sandbox"]["runner"]),
+                         (None, "docker"))
+
+
+def real_docker():
+    """True where the tests can use a real Docker: the docker client is
+    there, a server answers it, and this is the loop's own container with
+    its two volumes, as the README's command for these tests starts it."""
+    if os.environ.get("TOOL_RUNNER") != "docker" or not shutil.which("docker") or not a_tool_user():
+        return False
+    try:
+        return subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"], capture_output=True,
+                              timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+@unittest.skipUnless(real_docker(), "needs a real Docker: see \"Checking the sandbox\" in the README")
+class TestRealSandbox(unittest.TestCase):
+    """51. The sandbox itself, against a real Docker. These tests start the
+    loop as the image does, with TOOL_RUNNER=docker, and look at what a
+    command in a tool's container can reach.
+
+    They run only in the loop's own container, started with the Docker
+    socket and two volumes of its own, as the README's command does. The
+    working directory is the working volume, and the state directory is
+    the state volume."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.user = a_tool_user()
+        cls.top = os.getcwd()
+        cls.env = {name: os.environ[name] for name in ("TOOL_RUNNER", "TOOL_USER", "WORK_VOLUME", "STATE_VOLUME",
+                                                       "STATE_DIR", "TOOL_IMAGE") if name in os.environ}
+        cls.state = os.environ.get("STATE_DIR") or str(LOOP.resolve().parent / "state")
+        cls.env["STATE_DIR"] = cls.state
+
+    def setUp(self):
+        self.scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+        os.chmod(self.scratch, 0o755)
+        # A tenant of its own for every test.
+        self.tenant = f"t{os.urandom(4).hex()}"
+        self.addCleanup(self.remove_containers)
+
+    def remove_containers(self):
+        """Remove any container a failed test left, so it does not hold the
+        test's volumes."""
+        left = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=loop-up-{self.tenant}-"],
+                              capture_output=True, text=True, timeout=30).stdout.split()
+        if left:
+            subprocess.run(["docker", "rm", "-f", *left], capture_output=True, timeout=60)
+
+    def run_loop(self, scenario, env=None, policy=None, **kw):
+        rules = {"rules": [{"tool": t.name, "action": "run"} for t in sorted(TOOLS.iterdir())], **(policy or {})}
+        path = Path(self.scratch) / "policy.json"
+        path.write_text(json.dumps(rules))
+        # A real Docker takes its time: allow each run two minutes.
+        return run_loop(self.top, scenario, env={**self.env, "TENANT": self.tenant, "POLICY_FILE": str(path),
+                                                 **(env or {})}, patience=120, **kw)
+
+    def say(self, text, **kw):
+        """Run one command in a tool's container and return what the model
+        was shown of it, with the run."""
+        r = self.run_loop([command(text), answers("Done.")], **kw)
+        self.assertEqual(r.rc, 0, r.err)
+        return tool_results(r, 1)[0]["content"], r
+
+    def test_a_call_runs_in_a_container_and_the_record_says_so(self):
+        shown, r = self.say("echo hello; cat /proc/1/comm")
+        self.assertEqual(shown.split("\n")[:2], ["exit 0", "hello"])
+        sandbox = r.record[0]["sandbox"]
+        self.assertEqual(sandbox["runner"], "docker")
+        self.assertRegex(sandbox["docker_version"], r"^\d+\.\d+")
+        self.assertEqual(events_of(r, "tool_started")[0]["container"],
+                         f"loop-up-{self.tenant}-{r.record[0]['run']}-call_00001")
+        print(f"\n    Docker {sandbox['docker_version']}, limits applied: {sandbox['applied']}", file=sys.stderr)
+
+    def test_no_container_is_left_behind(self):
+        shown, r = self.say("true")
+        label = f"label=loop-up.run={self.tenant}/{r.record[0]['run']}"
+        left = subprocess.run(["docker", "ps", "-a", "--filter", label, "--format", "{{.Names}}"],
+                              capture_output=True, text=True, timeout=30).stdout.split()
+        self.assertEqual(left, [])
+
+    def test_the_tool_user_and_its_own_directory_as_work(self):
+        shown, r = self.say("id -u; pwd; echo $HOME; touch mine.txt; ls")
+        self.assertEqual(shown.split("\n"), ["exit 0", str(self.user.pw_uid), "/work", "/work", "mine.txt"])
+        self.assertTrue((Path(self.top) / "tenants" / self.tenant / "mine.txt").is_file())
+
+    def test_another_tenants_files_are_not_there(self):
+        other = f"o{os.urandom(4).hex()}"
+        shown, r = self.say("echo secret > theirs.txt", env={"TENANT": other})
+        self.assertTrue((Path(self.top) / "tenants" / other / "theirs.txt").is_file())
+        shown, r = self.say(f"ls -a /work; cat /work/tenants/{other}/theirs.txt /work/../{other}/theirs.txt 2>&1; "
+                            f"ls /work/tenants 2>&1")
+        self.assertNotIn("secret", shown)
+        self.assertNotIn("theirs.txt\n", shown + "\n")
+        self.assertIn("No such file or directory", shown)
+
+    def test_the_records_are_not_there(self):
+        shown, r = self.say(f"ls {self.state}/tenants 2>&1; ls {r_dir(self.state)} 2>&1; "
+                            f"ls $LOOP_OUTPUT_DIR; ls $LOOP_OUTPUT_DIR/.. 2>&1 | grep -c record.jsonl")
+        self.assertNotIn("record.jsonl\n", shown.replace("grep", ""))
+        self.assertEqual(shown.rstrip().split("\n")[-1], "0", shown)
+        self.assertIn("call_00001.args", shown, "its own run's saved output is there")
+
+    def test_saved_output_can_be_read_and_not_changed(self):
+        shown, r = self.say("cat $LOOP_OUTPUT_DIR/call_00001.args; echo; echo x > $LOOP_OUTPUT_DIR/new 2>&1; "
+                            "rm -f $LOOP_OUTPUT_DIR/call_00001.args 2>&1; echo done")
+        self.assertIn('{"command":', shown)
+        self.assertIn("Read-only file system", shown)
+        self.assertTrue((Path(r.record[0]["output_dir"]) / "call_00001.args").is_file())
+
+    def test_another_runs_saved_output_is_not_there(self):
+        shown, first = self.say("echo first-run-output")
+        shown, r = self.say(f"cat {first.record[0]['output_dir']}/call_00001.out 2>&1")
+        self.assertNotIn("first-run-output", shown)
+        self.assertIn("No such file or directory", shown)
+
+    def test_the_file_tools_work_in_their_containers(self):
+        script = [asks_for(call("a", "write_file", {"path": "a.txt", "content": "one\n"}),
+                           call("b", "read_file", {"path": "a.txt"}),
+                           call("c", "search", {"pattern": "one"}),
+                           call("d", "edit_file", {"path": "a.txt", "old_text": "one", "new_text": "two"}),
+                           call("e", "read_file", {"path": "/work/a.txt"})),
+                  answers("Done.")]
+        r = self.run_loop(script)
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertEqual([m["content"] for m in tool_results(r, 1)],
+                         ["exit 0\nwrote 4 bytes to a.txt", "exit 0\none", "exit 0\na.txt:1:one",
+                          "exit 0\nedited a.txt: replaced 3 characters with 3", "exit 0\ntwo"])
+
+    def test_the_image_cannot_be_changed(self):
+        shown, r = self.say("echo x >> /opt/loop-up/loop.py 2>&1; echo x > /opt/loop-up/policy.json 2>&1; "
+                            "touch /usr/local/bin/mine 2>&1; echo ok > /tmp/scratch && cat /tmp/scratch")
+        self.assertEqual(shown.count("Read-only file system") + shown.count("Permission denied"), 3, shown)
+        self.assertEqual(shown.rstrip().split("\n")[-1], "ok", "/tmp can be written")
+
+    def test_none_of_the_loops_settings(self):
+        shown, r = self.say("env | cut -d= -f1 | sort | tr '\\n' ' '; echo; cat /proc/1/environ | tr '\\0' '\\n' | "
+                            "grep -c -e LLM_ -e TENANT -e STATE_DIR -e TOOL_RUNNER",
+                            env={"LLM_API_KEY": "sk-secret-for-the-test"})
+        names = [n for n in shown.split("\n")[1].split() if n not in ("PWD", "SHLVL", "_", "OLDPWD")]
+        self.assertEqual(names, ["HOME", "LOGNAME", "LOOP_OUTPUT_DIR", "LOOP_RESULT_BYTES", "PATH", "USER"])
+        self.assertEqual(shown.rstrip().split("\n")[-1], "0", shown)
+        self.assertNotIn("sk-secret-for-the-test", json.dumps(r.record))
+
+    def test_the_loops_processes_cannot_be_seen(self):
+        shown, r = self.say("ls /proc | grep -c '^[0-9]'; cat /proc/*/cmdline | tr '\\0' ' '")
+        self.assertNotIn("loop.py", shown)
+        self.assertLess(int(shown.split("\n")[1]), 10)
+
+    def test_no_network(self):
+        shown, r = self.say("ls /sys/class/net | tr '\\n' ' '; echo; "
+                            "python3 -c \"import socket; socket.create_connection(('1.1.1.1', 53), 3)\" 2>&1 | tail -n 1; "
+                            "python3 -c \"import socket; socket.create_connection(('127.0.0.1', 11434), 3)\" 2>&1 | tail -n 1")
+        lines = shown.split("\n")
+        self.assertEqual(lines[1].split(), ["lo"], "only the loopback interface")
+        self.assertIn("Error", lines[2])
+        self.assertIn("Error", lines[3])
+
+    def test_no_terminal(self):
+        shown, r = self.say("if [ -t 0 ] || [ -t 1 ] || [ -t 2 ]; then echo a-terminal; fi; "
+                            "(echo y > /dev/tty) 2>&1; echo end", tty=[])
+        self.assertNotIn("a-terminal", shown)
+        self.assertIn("No such device or address", shown)
+        self.assertNotIn("y", r.tty)
+
+    def test_no_socket_and_no_special_rights(self):
+        shown, r = self.say("ls /var/run/docker.sock 2>&1; grep -e CapEff -e NoNewPrivs /proc/self/status")
+        self.assertIn("No such file or directory", shown)
+        self.assertRegex(shown, r"CapEff:\s+0000000000000000")
+        self.assertRegex(shown, r"NoNewPrivs:\s+1")
+
+    def test_only_files_carry_from_one_call_to_the_next(self):
+        script = [command("cd /tmp; export SEEN=1; echo kept > /work/kept.txt; echo lost > /tmp/lost.txt; sleep 300 &"),
+                  command("pwd; echo \"SEEN=${SEEN:-}\"; cat /work/kept.txt; ls /tmp; cat /proc/[0-9]*/comm | grep -c sleep"),
+                  answers("Done.")]
+        started = time.monotonic()
+        r = self.run_loop(script)
+        self.assertEqual(r.rc, 0, r.err)
+        self.assertLess(time.monotonic() - started, 60, "the background process held the loop")
+        self.assertEqual(tool_results(r, 2)[0]["content"], "exit 1\n/work\nSEEN=\nkept\n0")
+
+    def test_the_time_limit_stops_a_call_and_removes_its_container(self):
+        started = time.monotonic()
+        shown, r = self.say("echo before; sleep 300", policy={"tool_seconds": 3})
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertEqual(shown, "stopped: the call ran longer than the time limit of 3 seconds. "
+                                "What it printed up to then follows.\nbefore")
+        left = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=loop-up.run={self.tenant}/{r.record[0]['run']}"],
+                              capture_output=True, text=True, timeout=30).stdout.split()
+        self.assertEqual(left, [])
+
+    def test_the_ceiling_on_output_stops_a_call(self):
+        shown, r = self.say("yes 0123456789", policy={"output_bytes": 100000})
+        result = events_of(r, "tool_result")[0]
+        self.assertEqual(result["stopped"], "output limit")
+        self.assertEqual(os.path.getsize(Path(r.record[0]["output_dir"]) / "call_00001.out"), result["bytes"])
+
+    def test_a_tools_own_exit_code_comes_through(self):
+        for code in (0, 3, 125, 127):
+            shown, r = self.say(f"exit {code}")
+            self.assertEqual(events_of(r, "tool_result")[0]["exit_code"], code)
+
+    def test_the_memory_limit(self):
+        shown, r = self.say("cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes",
+                            policy={"tool_memory_mb": 64})
+        if not r.record[0]["sandbox"]["applied"]["tool_memory_mb"]:
+            self.assertIn("limit not in force: this Docker cannot limit memory", r.err)
+            self.skipTest("this Docker cannot limit memory, and the loop said so")
+        self.assertEqual(shown.split("\n")[1], str(64 * 1024 * 1024))
+
+    def test_the_process_limit(self):
+        shown, r = self.say("cat /sys/fs/cgroup/pids.max 2>/dev/null || cat /sys/fs/cgroup/pids/pids.max",
+                            policy={"tool_processes": 32})
+        if not r.record[0]["sandbox"]["applied"]["tool_processes"]:
+            self.skipTest("this Docker cannot limit the number of processes, and the loop said so")
+        self.assertEqual(shown.split("\n")[1], "32")
+
+    def test_the_cpu_limit(self):
+        shown, r = self.say("cat /sys/fs/cgroup/cpu.max 2>/dev/null || cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+                            policy={"tool_cpus": 0.5})
+        if not r.record[0]["sandbox"]["applied"]["tool_cpus"]:
+            self.skipTest("this Docker cannot limit CPU, and the loop said so")
+        self.assertIn("50000", shown.split("\n")[1])
+
+    def test_a_wrong_volume_name_is_caught_at_startup(self):
+        made = subprocess.run(["docker", "volume", "create"], capture_output=True, text=True, timeout=30).stdout.strip()
+        self.addCleanup(subprocess.run, ["docker", "volume", "rm", made], capture_output=True, timeout=30)
+        r = self.run_loop([command("true"), answers("Done.")], env={"WORK_VOLUME": made})
+        self.assertEqual(r.rc, 7, r.err)
+        self.assertIn("the sandbox could not be provided", r.err)
+        self.assertIn("WORK_VOLUME", r.err)
+        self.assertEqual(r.requests, [])
+
+    def test_ctrl_c_removes_the_container(self):
+        work = Path(self.top) / "tenants" / self.tenant
+
+        def stop_when_started(proc):
+            for _ in range(600):
+                if (work / "started.txt").exists():
+                    break
+                time.sleep(0.05)
+            proc.send_signal(signal.SIGINT)
+
+        watchers = []
+
+        def watch(proc):
+            watchers.append(threading.Thread(target=stop_when_started, args=(proc,)))
+            watchers[0].start()
+
+        r = self.run_loop([command("touch started.txt; sleep 300"), answers("Done.")], started=watch)
+        watchers[0].join()
+        self.assertEqual(r.rc, 130, r.err)
+        label = f"label=loop-up.run={self.tenant}/{r.record[0]['run']}"
+        left = subprocess.run(["docker", "ps", "-aq", "--filter", label], capture_output=True, text=True,
+                              timeout=30).stdout.split()
+        self.assertEqual(left, [])
+        self.assertEqual(r.record[-1]["reason"], "interrupted")
+
+    def test_a_killed_loops_container_is_removed_by_the_resume(self):
+        work = Path(self.top) / "tenants" / self.tenant
+
+        def kill_when_started(proc):
+            for _ in range(600):
+                if (work / "started.txt").exists():
+                    break
+                time.sleep(0.05)
+            proc.send_signal(signal.SIGKILL)
+
+        watchers = []
+
+        def watch(proc):
+            watchers.append(threading.Thread(target=kill_when_started, args=(proc,)))
+            watchers[0].start()
+
+        script = [command("touch started.txt; echo once >> count.txt; sleep 100"), answers("Done.")]
+        first = self.run_loop(script, started=watch, err_to_file=True)
+        watchers[0].join()
+        self.assertEqual(first.rc, -9)
+        run = first.record[0]["run"]
+        label = f"label=loop-up.run={self.tenant}/{run}"
+        left = subprocess.run(["docker", "ps", "-q", "--filter", label], capture_output=True, text=True,
+                              timeout=30).stdout.split()
+        self.assertEqual(len(left), 1, "the container outlives a loop that was killed outright")
+        r = self.run_loop(script[1:], env={"RESUME": run})
+        self.assertEqual(r.rc, 0, r.err)
+        resumed = [e for e in r.record if e["event"] == "run_resumed"][0]
+        self.assertEqual(resumed["containers_removed"], [f"loop-up-{self.tenant}-{run}-call_00001"])
+        left = subprocess.run(["docker", "ps", "-aq", "--filter", label], capture_output=True, text=True,
+                              timeout=30).stdout.split()
+        self.assertEqual(left, [])
+        self.assertEqual((work / "count.txt").read_text(), "once\n")
+        self.assertEqual(events_of(r, "tool_result")[0]["stopped"], "interrupted")
+
+    def test_how_long_a_call_takes(self):
+        # Not a check: a measurement, printed for the README and the design
+        # notes. Twenty calls that do nothing.
+        script = [command("true") for _ in range(20)] + [answers("Done.")]
+        r = self.run_loop(script)
+        self.assertEqual(r.rc, 0, r.err)
+        started = [e for e in r.record if e["event"] == "tool_started"]
+        results = [e for e in r.record if e["event"] == "tool_result"]
+        from datetime import datetime
+        took = sorted((datetime.fromisoformat(b["time"].replace("Z", "+00:00"))
+                       - datetime.fromisoformat(a["time"].replace("Z", "+00:00"))).total_seconds()
+                      for a, b in zip(started, results))
+        print(f"\n    a call of a tool that does nothing took {took[len(took) // 2]:.3f} seconds "
+              f"(the middle of 20; fastest {took[0]:.3f}, slowest {took[-1]:.3f})", file=sys.stderr)
+
+
+def r_dir(state):
+    """A pattern for every tenant's records under a state directory."""
+    return f"{state}/tenants/*/runs/*/record.jsonl"
 
 
 # Run every test when this file is run as a program. verbosity=2 prints one

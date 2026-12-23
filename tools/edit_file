@@ -27,7 +27,8 @@ import tempfile
 # New to Python? docs/READING-PYTHON.md explains the syntax this file uses.
 
 # The description the loop passes to the model. "parameters" is a JSON Schema:
-# the loop checks every call against it before this tool runs.
+# the loop checks every call against it before this tool runs. "runs" is for
+# the loop alone.
 SCHEMA = {"type": "function", "function": {
     "name": "edit_file",
     "description": ("Change an existing file in the working directory by replacing one exact "
@@ -40,7 +41,11 @@ SCHEMA = {"type": "function", "function": {
                                 "description": "the file's path, relative to the working directory"},
                        "old_text": {"type": "string",
                                     "description": "the exact text to replace, character for character"},
-                       "new_text": {"type": "string", "description": "the text to put in its place"}}}}}
+                       "new_text": {"type": "string", "description": "the text to put in its place"}}}},
+    # Where this tool runs and what it is given. The loop reads this and takes
+    # it out before the description goes to the model. See "Where a tool runs"
+    # in docs/DESIGN.md.
+    "runs": {"in": "container", "work": "write", "output": "none"}}
 
 
 def fail(message):

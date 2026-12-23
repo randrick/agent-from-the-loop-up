@@ -8,11 +8,14 @@
 # Put things back to a clean start. This deletes the two Docker volumes that
 # the README's commands use:
 #
-#   stage4          the model's working directory: every file it made
+#   stage5          the working directory: every tenant's files
 #   loop-up-state   the loop's state directory: every tenant's records
 #
 # After it, the next run starts the way the first one did, with an empty
 # working directory and no tenants.
+#
+# If you mount volumes under other names (WORK_VOLUME, STATE_VOLUME), this
+# script does not know them. Delete them yourself with "docker volume rm".
 #
 # This is a helper for trying the examples again from the beginning. It
 # deletes everything in both volumes or nothing at all. It cannot pick out
@@ -54,8 +57,8 @@ fi
 
 # What a volume holds, in words, for the list shown before deleting.
 describe() {
-    if [[ $1 == stage4 ]]; then
-        echo "the model's working directory and every file in it"
+    if [[ $1 == stage5 ]]; then
+        echo "the working directory: every tenant's files"
     else
         echo "the loop's state: every tenant's records"
     fi
@@ -64,7 +67,7 @@ describe() {
 # Which of the two volumes exist. "docker volume inspect" fails for a volume
 # that does not exist, and its output is not needed.
 found=""
-for volume in stage4 loop-up-state; do
+for volume in stage5 loop-up-state; do
     if docker volume inspect "$volume" >/dev/null 2>&1; then
         found="$found $volume"
     fi
@@ -105,6 +108,6 @@ for volume in $found; do
     fi
 done
 if [[ $failed == yes ]]; then
-    echo "reset.sh: not everything was deleted. Stop any running loop and try again." >&2
+    echo "reset.sh: not everything was deleted. Stop any running loop, remove any container named loop-up-... that \"docker ps -a\" still lists, and try again." >&2
     exit 1
 fi

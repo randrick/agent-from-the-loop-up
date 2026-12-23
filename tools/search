@@ -22,12 +22,15 @@
 #   a name search   one path a line:    reports/q3.txt
 #
 # At most 100 lines come back, each cut at 200 bytes, and never more than
-# the loop's allocation for one turn's results (LOOP_RESULT_BYTES). A last
+# the loop's allocation for one iteration's results (LOOP_RESULT_BYTES). A last
 # line says how many more matches there were. A search that finds nothing
 # succeeds: it prints "No matches." and exits 0.
 #
 # It looks in two places: the working directory, and the saved output of this
-# run's earlier calls. It never writes.
+# run's earlier calls. It never writes, and it could not: the last line of
+# its description, "runs", asks the loop for a container with those two
+# places mounted read-only. The loop takes that line out before the model
+# sees the rest.
 
 # New to bash? docs/READING-BASH.md explains the syntax this file uses.
 
@@ -46,7 +49,8 @@ if [[ ${1:-} == --schema ]]; then
       "pattern": {"type": "string", "description": "the text to look for inside files. A plain word or phrase works as it is. It is read as an extended regular expression, the kind grep -E takes."},
       "name": {"type": "string", "description": "a file name pattern, such as *.txt or report-*. Only files whose name matches are searched or listed."},
       "path": {"type": "string", "description": "the directory or file to search, relative to the working directory, or the full path of the saved output directory (default: the working directory)"},
-      "ignore_case": {"type": "boolean", "description": "true to treat capital and small letters as the same (default false)"}}}}}
+      "ignore_case": {"type": "boolean", "description": "true to treat capital and small letters as the same (default false)"}}}},
+ "runs": {"in": "container", "work": "read", "output": "read"}}
 EOF
     exit 0
 fi

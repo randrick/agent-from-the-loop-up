@@ -15,10 +15,13 @@
 #
 # It reads in two places: the working directory, and the saved output of this
 # run's earlier calls. Working only there is part of what this tool is, the
-# way reading a file and never deleting one is. It is not a security
-# boundary: the run_command tool can still read any file in the container.
+# way reading a file and never deleting one is. The loop holds the same
+# boundary from outside: this tool runs in a container of its own that has
+# those two places mounted read-only, and nothing else of the tenant's or the
+# loop's. The last line of the description below, "runs", is where this tool
+# asks for that. The loop takes the line out before the model sees the rest.
 #
-# The loop shows the model only so much of one result. It tells every tool
+# The loop shows the model only so much of one iteration's results. It tells every tool
 # how much, in LOOP_RESULT_BYTES. This tool stays under it by returning whole
 # lines and saying which ones, so a long file is read in pieces:
 #
@@ -42,7 +45,8 @@ if [[ ${1:-} == --schema ]]; then
     "properties": {
       "path": {"type": "string", "description": "the file's path, relative to the working directory, or the full path of a saved output file"},
       "start_line": {"type": "integer", "description": "the first line to return, counted from 1 (default 1)"},
-      "line_count": {"type": "integer", "description": "the most lines to return (default: as many as fit in one result)"}}}}}
+      "line_count": {"type": "integer", "description": "the most lines to return (default: as many as fit in one result)"}}}},
+ "runs": {"in": "container", "work": "read", "output": "read"}}
 EOF
     exit 0
 fi
@@ -98,7 +102,7 @@ if [[ ! -f $target ]]; then
 fi
 
 # The most this tool may print, in bytes: the loop's allocation for one
-# turn's results. 0 means there is none.
+# iteration's results. 0 means there is none.
 cap=${LOOP_RESULT_BYTES:-0}
 [[ $cap =~ ^[0-9]+$ ]] || cap=0
 # -r is true for a file this user may read.

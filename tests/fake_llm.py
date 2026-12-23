@@ -11,8 +11,9 @@ each POST gets the next response from a fixed script. A real model answers
 differently every run, so a test built on one cannot pass or fail reliably.
 This fake answers the same way every time, and needs no model and no GPU.
 
-The tests start it with start(SCENARIO). It records every request it
-receives, so a test can check what the loop actually sent.
+The tests start it with start(SCENARIO), where SCENARIO is the name of one of
+the scenarios below or a scenario of the test's own. It records every request
+it receives, so a test can check what the loop actually sent.
 """
 import json
 import os
@@ -38,10 +39,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 #                              request, at four bytes a token
 #   cut_short(response)        the same, stopped at the model's output limit
 #
-# A scenario can also be two lists, {"turns": [...], "summaries": [...]}.
+# A scenario can also be two lists, {"main": [...], "summaries": [...]}.
 # The loop decides for itself when to ask for a summary, so such a scenario
 # keeps the answers to those requests apart: a request for a summary gets
-# the next of "summaries", and any other request the next of "turns".
+# the next of "summaries", and any other request the next of "main". A
+# test can also hand start() a scenario of its own, in place of a name.
 #
 # New to Python? docs/READING-PYTHON.md explains the syntax this file uses.
 
@@ -272,40 +274,7 @@ SCENARIOS = {
         asks_for(call("call_1", "shout", {"text": "hello"})),
         answers("Done."),
     ],
-    # Four writes, three of them under src, each spelled a different way.
-    # A path rule must match all three, and only those.
-    "path_rule": [
-        asks_for(call("call_1", "write_file", {"path": "src/a.py", "content": "a"}),
-                 call("call_2", "write_file", {"path": "./src/b.py", "content": "b"}),
-                 call("call_3", "write_file", {"path": "docs/../src/c.py", "content": "c"}),
-                 call("call_4", "write_file", {"path": "notes.txt", "content": "n"})),
-        answers("Done."),
-    ],
-    # Writes under src whose paths the bash tools change before use: a NUL
-    # character, which they drop, and a new line at the end, which they
-    # remove.
-    "src_write_odd_paths": [
-        asks_for(call("call_1", "write_file", {"path": "src/a\u0000.py", "content": "a"}),
-                 call("call_2", "write_file", {"path": "src/b.py\n", "content": "b"})),
-        answers("Done."),
-    ],
-    # A write outside the working directory.
-    "path_outside": [
-        asks_for(call("call_1", "write_file", {"path": "../outside.txt", "content": "x"})),
-        answers("Done."),
-    ],
-    # A write through lib/a.py.
-    "lib_write": [
-        asks_for(call("call_1", "write_file", {"path": "lib/a.py", "content": "a"})),
-        answers("Done."),
-    ],
-    # One write under src.
-    "src_write": [
-        asks_for(call("call_1", "write_file", {"path": "src/a.py", "content": "a"})),
-        answers("Done."),
-    ],
-    # A write under reports, then a write elsewhere. The shipped policy for
-    # the tenant named example asks before the first and not the second.
+    # A write under reports, then a write elsewhere.
     "reports_write": [
         asks_for(call("call_1", "write_file", {"path": "reports/q3.md", "content": "q3"}),
                  call("call_2", "write_file", {"path": "notes.md", "content": "n"})),
@@ -392,7 +361,7 @@ SCENARIOS = {
 
     # ---- stage 4: the context view ----
 
-    # One command that prints far more than one turn's results may take: the numbers 1 to 3000,
+    # One command that prints far more than one iteration's results may take: the numbers 1 to 3000,
     # 13,893 bytes.
     "long_output": [
         command("seq 1 3000"),
@@ -437,18 +406,18 @@ SCENARIOS = {
         asks_for(call("c", "x" * 50000, {})),
         answers("Done."),
     ],
-    # A turn with a long result, then a reply cut off at the output limit,
+    # An iteration with a long result, then a reply cut off at the output limit,
     # then the answer. The service counts four bytes to a token.
     "cut_off_after_results": [
         measured(command("seq 1 3000")),
         measured(cut_short(answers("The answer is fo"))),
         measured(answers("Done.")),
     ],
-    # Two turns, then a reply cut off at the output limit whose request the
+    # Two iterations, then a reply cut off at the output limit whose request the
     # service counts at 4,000 tokens, then the answer. The counts are fixed
     # by hand.
     "cut_off_then_summary": {
-        "turns": [counted(command(PRINTS_600), 200, 50),
+        "main": [counted(command(PRINTS_600), 200, 50),
                   counted(command(PRINTS_600), 500, 60),
                   counted(cut_short(answers("The answer is fo")), 4000, 5),
                   counted(answers("Done."), 900, 5)],
@@ -456,7 +425,7 @@ SCENARIOS = {
     },
     # A long run whose summaries come back with no token counts.
     "summary_no_count": {
-        "turns": [measured(command(PRINTS_600)) for n in range(14)] + [measured(answers("Done."))],
+        "main": [measured(command(PRINTS_600)) for n in range(14)] + [measured(answers("Done."))],
         "summaries": [no_count(answers(f"SUMMARY {n}")) for n in range(8)],
     },
     # A long output, then a tool that does not exist, in one reply.
@@ -484,26 +453,26 @@ SCENARIOS = {
     ],
     # A long run, for a summary. Every reply prints 612 bytes.
     "long_run": {
-        "turns": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
+        "main": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
         "summaries": [no_count(answers(f"SUMMARY {n}")) for n in NUMBERS],
     },
     # The same run, with a service that counts tokens at four bytes each.
     "long_run_measured": {
-        "turns": [measured(command(PRINTS_600)) for n in range(40)] + [measured(answers("Done."))],
+        "main": [measured(command(PRINTS_600)) for n in range(40)] + [measured(answers("Done."))],
         "summaries": [measured(answers(f"SUMMARY {n}")) for n in range(8)],
     },
     # Summaries that fail: empty, cut off, and one that carries a tool call.
     "summary_empty_twice": {
-        "turns": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
+        "main": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
         "summaries": [no_count(EMPTY), no_count(EMPTY)],
     },
     "summary_bad_then_good": {
-        "turns": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
+        "main": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
         "summaries": [no_count(cut_short(answers("SUMM")))]
                      + [no_count(answers(f"SUMMARY {n}")) for n in NUMBERS],
     },
     "summary_with_call_twice": {
-        "turns": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
+        "main": [no_count(command(PRINTS_600)) for n in range(14)] + [no_count(answers("Done."))],
         "summaries": [no_count(command("touch ran-from-summary")),
                       no_count((200, {"choices": [{"message": {"role": "assistant", "content": "text too",
                                                                "tool_calls": [call("c", "run_command",
@@ -512,7 +481,7 @@ SCENARIOS = {
     # The same long run, with a service that counts one byte to a token and
     # summaries of some length.
     "long_run_dense": {
-        "turns": [dense(command(PRINTS_600)) for n in range(14)] + [dense(answers("Done."))],
+        "main": [dense(command(PRINTS_600)) for n in range(14)] + [dense(answers("Done."))],
         "summaries": [dense(answers("S" * 300 + f" SUMMARY {n}")) for n in range(16)],
     },
     # One short call, then eight long ones in one reply. The service counts
@@ -522,10 +491,10 @@ SCENARIOS = {
         measured(asks_for(*[call("c", "run_command", {"command": PRINTS_600}) for n in range(8)])),
         measured(answers("Done.")),
     ],
-    # A short turn, then a reply with a text nearly as long as the input's
+    # A short iteration, then a reply with a text nearly as long as the input's
     # space.
     "long_text_after_short": {
-        "turns": [no_count(says_and_calls("t" * 300, "echo one")),
+        "main": [no_count(says_and_calls("t" * 300, "echo one")),
                   no_count(says_and_calls("t" * 3300, "echo two")),
                   no_count(answers("never reached"))],
         "summaries": [no_count(answers("SUMMARY ONE"))],
@@ -591,13 +560,14 @@ def start(scenario):
     LLM_BASE_URL. requests is a list that fills with one entry per request
     received: {"path", "authorization", "body"}. Call server.shutdown() when
     the test is done."""
-    script = SCENARIOS[scenario]
+    # A name picks one of the scenarios above. Anything else is a scenario.
+    script = SCENARIOS[scenario] if isinstance(scenario, str) else scenario
     # Two lists to answer from: one for requests for a summary, one for the
     # rest. A scenario that is one list answers every request from it.
     if isinstance(script, dict):
-        turns, summaries = list(script["turns"]), list(script["summaries"])
+        main, summaries = list(script["main"]), list(script["summaries"])
     else:
-        turns = summaries = list(script)
+        main = summaries = list(script)
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -613,7 +583,7 @@ def start(scenario):
                              "body": body})
             # Take the next response from the script.
             # A request for a summary is the only kind that sets max_tokens.
-            answers_left = summaries if "max_tokens" in body else turns
+            answers_left = summaries if "max_tokens" in body else main
             entry = answers_left.pop(0) if answers_left else (500, {"error": {"message": "fake_llm: script exhausted"}})
             # An entry may be a function of the request, as measured() makes.
             status, payload = entry(body) if callable(entry) else entry

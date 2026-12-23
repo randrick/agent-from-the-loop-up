@@ -13,6 +13,11 @@
 #   write_file < args     read {"path": "...", "content": "..."} on standard
 #                         input, write the file, report it, exit 0; or print
 #                         "error: ..." and exit 1
+#
+# The last line of the description, "runs", is for the loop alone. It asks
+# for a container with the tenant's working directory to read and write, and
+# without this run's saved output. The loop takes that line out before the
+# model sees the rest.
 
 # New to bash? docs/READING-BASH.md explains the syntax this file uses.
 
@@ -29,7 +34,8 @@ if [[ ${1:-} == --schema ]]; then
   "parameters": {"type": "object", "required": ["path", "content"],
     "properties": {
       "path": {"type": "string", "description": "the file's path, relative to the working directory"},
-      "content": {"type": "string", "description": "the complete content of the file"}}}}}
+      "content": {"type": "string", "description": "the complete content of the file"}}}},
+ "runs": {"in": "container", "work": "write", "output": "none"}}
 EOF
     exit 0
 fi

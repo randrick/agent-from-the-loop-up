@@ -17,6 +17,10 @@
 # The check keeps its record in a scratch directory of its own, under a tenant
 # named live-check, and removes both when it ends. It needs no state volume.
 #
+# It runs the loop with its tools beside it (TOOL_RUNNER not set), so it needs
+# no Docker socket either. What it checks is your model and the way to it.
+# The sandbox has checks of its own: see "Checking the sandbox" in the README.
+#
 # Usage:  tests/live.sh
 # Config: LLM_BASE_URL, LLM_MODEL, LLM_API_KEY, LLM_REASONING_EFFORT and
 #         LLM_CONTEXT_WINDOW, the same as loop.py. LLM_CONTEXT_WINDOW must be
@@ -38,21 +42,23 @@ if [[ -x $here/../loop.py ]]; then loop=$here/../loop.py; else loop=$(command -v
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/work" "$tmp/state"
-# In the container image the tools run as another user (TOOL_USER), and the
-# working directory must belong to that user. mktemp made "$tmp" for its
-# owner only, so it is opened up enough for that user to pass through.
+# In the container image the tools run as another user (TOOL_USER). The loop
+# makes the tenant's working directory inside "$tmp/work" and gives it to
+# that user. mktemp made "$tmp" for its owner only, so it is opened up enough
+# for that user to pass through.
 if [[ -n ${TOOL_USER:-} ]]; then
-    chmod 755 "$tmp"
-    chown "$TOOL_USER" "$tmp/work"
+    chmod 755 "$tmp" "$tmp/work"
 fi
 
 echo "# Asking the model to write one file with the write_file tool. Without a GPU this can take minutes."
 # Run the loop inside the scratch directory. The parentheses keep the cd from
 # changing directory for the rest of this script. The final answer goes to
 # the file "out". The "+" lines and any error go to the file "err". Settings
-# written in front of a command apply to that command only.
+# written in front of a command apply to that command only. TOOL_RUNNER is
+# set to nothing, so the tools run beside the loop. MAX_ITERATIONS and RESUME
+# are set to nothing too, in case they are set where this script is run.
 (cd "$tmp/work" &&
-    STATE_DIR="$tmp/state" TENANT=live-check \
+    STATE_DIR="$tmp/state" TENANT=live-check TOOL_RUNNER= RESUME= MAX_ITERATIONS= \
     "$loop" "Use the write_file tool to create check.txt containing loop-ok. Then tell me you did." \
         >"$tmp/out" 2>"$tmp/err")
 rc=$?

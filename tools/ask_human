@@ -16,6 +16,11 @@
 #
 # The model decides whether to call this tool. Whether it may is up to the
 # policy, as for every other tool.
+#
+# Every other tool runs in a container of its own, which has no terminal.
+# This one needs the terminal, so the last line of its description, "runs",
+# says it runs beside the loop. The loop takes that line out before the model
+# sees the rest.
 
 # New to bash? docs/READING-BASH.md explains the syntax this file uses.
 
@@ -30,7 +35,8 @@ if [[ ${1:-} == --schema ]]; then
   "name": "ask_human",
   "description": "Ask the person at the terminal a question and return their answer. Use it when you need a decision or a fact that only the person has.",
   "parameters": {"type": "object", "required": ["question"],
-    "properties": {"question": {"type": "string", "description": "the question to ask, in plain words"}}}}}
+    "properties": {"question": {"type": "string", "description": "the question to ask, in plain words"}}}},
+ "runs": {"in": "loop", "work": "none", "output": "none"}}
 JSON
     exit 0
 fi

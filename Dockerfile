@@ -4,11 +4,16 @@
 # SPDX-License-Identifier: MIT
 # Provided as is, in the hope that it is useful, with no warranty. See LICENSE.
 #
-# A throwaway place to run loop.py. The model's tool calls run inside this
-# container, so the only files they can touch are the container's and the two
-# volumes mounted in it: the working directory at /work and the state
-# directory at /opt/loop-up/state, beside the loop. The network is not
-# restricted. The model runs outside, behind an OpenAI-style API.
+# The image the loop runs in, and the image every tool's container is started
+# from. One image serves both, so there is one thing to build.
+#
+# The loop runs in a container started from this image, with two volumes and
+# the Docker socket (see the README). For every call of a tool it asks Docker
+# for a second, short-lived container from the same image, with the tool as
+# its program. That container is given its tenant's working directory and the
+# run's saved output, and nothing else: no network, no terminal, none of the
+# loop's settings and no socket. The model runs outside, behind an
+# OpenAI-style API.
 #
 # The image does not contain /opt/loop-up/state, on purpose. The loop keeps its
 # record there and refuses to start if the directory is missing. So it exists
@@ -17,14 +22,14 @@
 #
 # On a Linux machine, loop.py could run directly on the host. It runs in a
 # container here for two reasons:
-# - Readers can try the examples without a Linux machine.
-# - The container is still the only thing that limits what a call can do once
-#   it runs. The policy asks you before every run_command call, but on the
-#   host a call you approve runs with your own rights. Asked to "clean
-#   up my home directory", a model could ask for rm -rf ~ by mistake, and a
-#   tired yes would run it. On the host, that deletes your files. In here, it
-#   runs as a user with no special rights and deletes the container's
-#   working files.
+# - Readers can try the examples without a Linux machine, and without Python
+#   on their own.
+# - Run by hand, outside this image, the loop has no sandbox unless
+#   TOOL_RUNNER says so: a call you approve then runs beside the loop with
+#   your own rights. Asked to "clean up my home directory", a model could
+#   ask for rm -rf ~ by mistake, and a tired yes would run it. Started from
+#   this image, the same command runs in a container of its own that holds
+#   one tenant's working files.
 #
 # Reading this file
 #
@@ -43,11 +48,14 @@ FROM debian:13-slim
 # requests with its own HTTP client. bash and jq run the other tools, with
 # awk, grep and find, which the base image already has.
 # ca-certificates lets the loop reach an LLM service over HTTPS.
+# docker-cli is the docker command alone, with no Docker Engine. The loop
+# uses it to ask the Docker that started it for each tool's container. It
+# reaches that Docker through the socket the README's command mounts.
 # "&&" runs the next command only if the one before it worked.
 # --no-install-recommends leaves out optional extras. Removing the package
 # lists at the end keeps the image small.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends bash ca-certificates jq python3 \
+ && apt-get install -y --no-install-recommends bash ca-certificates docker-cli jq python3 \
  && rm -rf /var/lib/apt/lists/*
 
 # The loop, its tools, its policies and its instruction for a summary, side
@@ -57,14 +65,17 @@ RUN apt-get update \
 # /usr/local/bin/loop.py a link to the real file, so loop.py can be run by
 # name from anywhere.
 COPY --chmod=755 loop.py /opt/loop-up/loop.py
+# The nine files loop.py uses, beside it. Python looks for them in the
+# directory of the real loop.py, whatever directory the loop is started in.
+COPY --chmod=644 config.py state.py shutdown.py record.py model.py context.py sandbox.py tool_schema.py policy.py /opt/loop-up/
 COPY --chmod=755 tools /opt/loop-up/tools
-COPY --chmod=644 policy.json policy-example.json policy-reports.json summary-instruction.txt /opt/loop-up/
+COPY --chmod=644 policy.json policy-reports.json summary-instruction.txt /opt/loop-up/
 # Each tenant's own policy, if it has one: tenants/<tenant>/policy.json, beside
 # the project's policy.json. To give a tenant a policy, add its file and build
 # the image again.
 COPY tenants /opt/loop-up/tenants
 # The folder of reports the README's example works on. The README copies it
-# into the working directory before the run.
+# into a tenant's working directory before the run.
 COPY examples/reports /opt/loop-up/examples/reports
 # Any user may read the reports, whatever modes the files had where the image
 # was built. X gives the directories their x and leaves the files without it.
@@ -83,24 +94,32 @@ COPY --chmod=755 tests /tests
 # command passes LLM_BASE_URL, which replaces this default.
 ENV LLM_BASE_URL=http://host.docker.internal:11434/v1
 
-# The user the tools run as. The loop itself runs as root and starts every
-# tool as this user, who has no special rights. Everything copied in above
-# belongs to root, so a tool can read the loop, the tools and the policies
-# and cannot change them. In the state directory this user can read the
-# saved output of each run's calls. The records are closed to it, and it can
-# change nothing there.
+# The user the tools run as. The loop itself runs as root. It starts every
+# tool's container as this user, who has no special rights, and it runs the
+# one tool that stays beside it, ask_human, as this user too. Everything
+# copied in above belongs to root, so that tool cannot change the loop, the
+# tools or the policies. The records are closed to it.
 #   useradd            add a user to the image
 #   --no-create-home   make no home directory for it
 #   --home-dir /work   its home is the working directory
-# /work is made here and given to that user ("chown"). A new volume mounted
-# at /work takes over that ownership, so the tools can write there.
+# /work is made here and given to that user. A volume is mounted over it, and
+# the loop makes a directory in it for each tenant, tenants/<tenant>, which
+# it gives to this user. That directory is what a tool's container has at
+# /work. Docker can give an empty directory it mounts the owner of the
+# image's directory at that path, so this one has the owner a tenant's
+# directory must have.
 RUN useradd --no-create-home --home-dir /work --shell /bin/bash tool \
- && mkdir /work \
- && chown tool:tool /work
+ && mkdir /work && chown tool:tool /work
 ENV TOOL_USER=tool
+
+# How a tool is run: in a container of its own, which the loop asks Docker
+# for. Without this setting the loop runs tools beside itself, as it does
+# when the script is run by hand.
+ENV TOOL_RUNNER=docker
 
 # A container starts in /work, where the README mounts a volume, and runs
 # loop.py. Whatever follows the image name on the "docker run" line is passed
-# to loop.py as its request.
+# to loop.py as its request. A tool's container is started from this image
+# too, with the tool as its program in place of loop.py.
 WORKDIR /work
 ENTRYPOINT ["loop.py"]

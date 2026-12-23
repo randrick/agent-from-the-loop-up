@@ -1,5 +1,5 @@
 {
-  "max_steps": 50,
+  "max_iterations": 50,
   "results_share": 0.25,
   "reply_share": 0.25,
   "rules": [

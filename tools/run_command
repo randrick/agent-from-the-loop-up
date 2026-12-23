@@ -18,6 +18,11 @@
 #
 # A failure is reported on standard output, starting with "error:", so that
 # the model reads it and can correct the call.
+#
+# The description ends with a line for the loop alone, "runs". It says where
+# this tool runs and what it is given: a container of its own, the tenant's
+# working directory to read and write, and this run's saved output to read.
+# The loop takes that line out before the description goes to the model.
 
 # New to bash? docs/READING-BASH.md explains the syntax this file uses.
 
@@ -30,12 +35,14 @@ set -uo pipefail
 if [[ ${1:-} == --schema ]]; then
     # The description the loop passes to the model. "parameters" is a JSON
     # Schema: the loop checks every call against it before this tool runs.
+    # "runs" is for the loop: see the top of this file.
     cat <<'EOF'
 {"type": "function", "function": {
   "name": "run_command",
   "description": "Run a shell command with bash in the working directory. Returns what the command printed, output and error output together. Each call starts a new shell, so a cd or a variable does not carry over to the next call. The command gets no input.",
   "parameters": {"type": "object", "required": ["command"],
-    "properties": {"command": {"type": "string", "description": "the shell command to run"}}}}}
+    "properties": {"command": {"type": "string", "description": "the shell command to run"}}}},
+ "runs": {"in": "container", "work": "write", "output": "read"}}
 EOF
     exit 0
 fi
@@ -57,8 +64,8 @@ fi
 #                    at once, so it cannot wait for input and hang the loop
 #   2>&1             error output joins standard output, so the model sees
 #                    both, in the order they were printed
-# There is no time limit. A command that never finishes holds the loop until
-# it is stopped.
+# This tool sets no time limit of its own. The loop limits every call: when
+# the time is up it removes this tool's container, and the command with it.
 bash -c "$cmd" </dev/null 2>&1
 # The command's exit code is this tool's exit code. exit with no number
 # exits with the code of the last command.
